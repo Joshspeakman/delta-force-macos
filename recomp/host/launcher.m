@@ -1,14 +1,26 @@
-// The launch window, laid out like the Dungeon Siege ports': a banner (the game's logo over its own textured background
-// and one of its screenshots), the Controls row, and a button for each group of settings (Display, Multiplayer, Key Guide,
-// Updates) that opens it as a panel. Choices are remembered in <data>/launcher.plist, then Play.
-// The art is fetched at install time (tools/df_art.py: the logo, background and a screenshot from the game's Steam store
-// page, or failing that the game's own splash and menu screens) into <data>/art, and a copy in the app's Resources/art.
+// The launch window: the Controls, then a group for each kind of setting (Display, Multiplayer, Key Guide, Updates);
+// choices are remembered in <data>/launcher.plist, then Play. Dressed as the game is: its intro (Delta Force 2), its own
+// screens and Steam's key art and screenshots drifting and crossfading behind it, smoke rolling, dust drifting, far guns
+// flashing and tracers crossing the sky, the game's logo, an operator in a gun-sight's frame (night-vision lines, a scan
+// sweeping), dark olive plates with the menus' green (amber in Delta Force 2) corner brackets.
+// The art is made at install time (tools/df_art.py) into <data>/art, with a copy in the app's Resources/art:
+//   logo.png, backdrop.jpg, shot.jpg   Steam's logo, library background and a screenshot (or the game's own menu)
+//   scene-<n>.png/jpg                   the game's own screens; Delta Force 2's intro (with ffmpeg)
+//   portrait.png/jpg, store-portrait.jpg, store-shot-<n>.jpg   the portrait (the game's; Steam's capsule) and screenshots
 // Nothing from the game is stored in this project; without the art the window writes the title in plain colours.
 // The renderer (Colors: 256 / 16 Million / Hardware) and the in-game resolution stay in the game's own settings screen.
+// Development: DS_LAUNCHER_SHOT=<png> renders the window (twice its size) and returns (DS_LAUNCHER_OPEN=<group> that
+// group's panel open, DS_LAUNCHER_PICK=<controls> a Controls choice, DS_LAUNCHER_APPLY=1 the Controls written as Play
+// would, DS_LAUNCHER_FOCUS=<n>, DS_LAUNCHER_TIME=<s> the animation's clock, DS_LAUNCHER_ART=<folder> the art from
+// there only, DS_LAUNCHER_TIMING=1 what a frame costs, or frames a second in the window); DS_LAUNCHER_HOME=<folder>
+// the launcher's settings and art from there instead of the data folder; DS_LAUNCHER_PLAY=1 presses Play.
 #import <AppKit/AppKit.h>
+#import <GameController/GameController.h>
+#import <QuartzCore/QuartzCore.h>
 #include "../runtime/edition.h"
 
 // ---------------------------------------------------------------- settings
+typedef struct { NSString *value, *label, *note; } Choice;
 @interface DSRow : NSObject
 @property NSString *title; @property NSArray<NSDictionary *> *choices; @property NSInteger index;
 @property (copy) void (^didStep)(NSInteger previous);
@@ -16,24 +28,73 @@
 @end
 @implementation DSRow @end
 
+static NSColor *rgb(double r, double g, double b, double a) { return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a]; }
 #ifdef DF2_EDITION                                   /* Delta Force 2's amber menus, Delta Force's green ones */
-static NSColor *accent(void) { return [NSColor colorWithSRGBRed:0.98 green:0.72 blue:0.22 alpha:1]; }
-static NSColor *accent_dim(void) { return [NSColor colorWithSRGBRed:0.62 green:0.45 blue:0.16 alpha:1]; }
+static NSColor *gold(void) { return rgb(0.98, 0.72, 0.22, 1); }
+static NSColor *ember(double a) { return rgb(1.00, 0.55, 0.12, a); }  /* a muzzle's flash */
 #else
-static NSColor *accent(void) { return [NSColor colorWithSRGBRed:0.45 green:0.92 blue:0.36 alpha:1]; }
-static NSColor *accent_dim(void) { return [NSColor colorWithSRGBRed:0.27 green:0.55 blue:0.22 alpha:1]; }
+static NSColor *gold(void) { return rgb(0.52, 0.92, 0.40, 1); }
+static NSColor *ember(double a) { return rgb(1.00, 0.62, 0.20, a); }
 #endif
-static NSColor *text_c(void) { return [NSColor colorWithSRGBRed:0.93 green:0.93 blue:0.88 alpha:1]; }
-static NSColor *dim(void) { return [NSColor colorWithSRGBRed:0.66 green:0.66 blue:0.6 alpha:1]; }
-static NSFont *din(CGFloat size) { return [NSFont fontWithName:@"DINCondensed-Bold" size:size] ?: [NSFont systemFontOfSize:size weight:NSFontWeightBold]; }
-static NSFont *body(CGFloat size, BOOL bold)
+static NSColor *parchment(void) { return rgb(0.93, 0.93, 0.88, 1); }
+static NSColor *dim(void) { return rgb(0.64, 0.66, 0.60, 1); }
+static NSColor *blood(double a) { return rgb(0.20, 0.22, 0.14, a); } /* olive drab */
+static NSFont *cp(CGFloat size, BOOL bold)                            /* the menus' condensed stencil capitals */
 {
-    return [NSFont fontWithName:bold ? @"AvenirNextCondensed-DemiBold" : @"AvenirNextCondensed-Medium" size:size]
-        ?: [NSFont systemFontOfSize:size weight:bold ? NSFontWeightSemibold : NSFontWeightRegular];
+    NSFont *f = [NSFont fontWithName:bold ? @"DINCondensed-Bold" : @"DINAlternate-Bold" size:bold ? size * 1.18 : size];
+    return f ?: [NSFont systemFontOfSize:size weight:bold ? NSFontWeightBold : NSFontWeightRegular];
+}
+static NSFont *book(CGFloat size, BOOL italic)   /* the blurb and the notes: a briefing's condensed type */
+{
+    return [NSFont fontWithName:italic ? @"AvenirNextCondensed-MediumItalic" : @"AvenirNextCondensed-Regular" size:size * 1.05] ?: [NSFont systemFontOfSize:size];
+}
+static double hash01(double x) { double s = sin(x * 12.9898) * 43758.5453; return s - floor(s); }   /* a fixed random number in 0..1 */
+
+// ---------------------------------------------------------------- pictures
+/* an image drawn to fill r (cropped to its shape), zoomed by z about a point (fx, fy in 0..1 of the picture, from the top) */
+static NSImageInterpolation fill_interp = NSImageInterpolationHigh;   /* (the moving backdrop: Medium, cheaper per frame) */
+static void draw_fill_z(NSImage *img, NSRect r, CGFloat alpha, CGFloat z, CGFloat fx, CGFloat fy)
+{
+    if (!img) return; NSSize s = img.size; if (s.width <= 0 || s.height <= 0) return;
+    CGFloat k = MAX(r.size.width / s.width, r.size.height / s.height) * z, w = r.size.width / k, h = r.size.height / k;
+    CGFloat x = (s.width - w) * fx, y = (s.height - h) * (1 - fy);                      /* (image space is bottom-up) */
+    [img drawInRect:r fromRect:NSMakeRect(x, y, w, h) operation:NSCompositingOperationSourceOver fraction:alpha respectFlipped:YES hints:@{NSImageHintInterpolation: @(fill_interp)}];
+}
+/* a picture of size points at scale pixels per point, drawn by draw() the way the window draws (top-down) */
+static NSImage *offscreen(NSSize size, CGFloat scale, void (^draw)(void))
+{
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)ceil(size.width * scale) pixelsHigh:(NSInteger)ceil(size.height * scale)
+                                                                 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    rep = [rep bitmapImageRepByRetaggingWithColorSpace:NSColorSpace.sRGBColorSpace] ?: rep;   /* (as the window's: no conversion per frame) */
+    rep.size = size;
+    CGContextRef cg = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep].CGContext;
+    [NSGraphicsContext saveGraphicsState];
+    CGContextTranslateCTM(cg, 0, size.height); CGContextScaleCTM(cg, 1, -1);
+    [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES]];
+    draw();
+    [NSGraphicsContext restoreGraphicsState];
+    NSImage *img = [[NSImage alloc] initWithSize:size]; [img addRepresentation:rep];
+    return img;
+}
+/* a picture made ready to draw every frame: decoded once, at most maxw pixels wide */
+static NSImage *ready(NSImage *img, CGFloat maxw)
+{
+    if (!img || img.size.width < 16) return nil;
+    NSSize s = img.size; NSInteger pw = 0, ph = 0;                     /* (its pixels: a JPEG at 300 dpi is small in points) */
+    for (NSImageRep *r in img.representations) if (r.pixelsWide > pw) { pw = r.pixelsWide; ph = r.pixelsHigh; }
+    if (pw > 0 && ph > 0) s = NSMakeSize(pw, ph);
+    CGFloat k = MIN(1.0, maxw / s.width);
+    return offscreen(NSMakeSize(round(s.width * k), round(s.height * k)), 1, ^{
+        [img drawInRect:NSMakeRect(0, 0, round(s.width * k), round(s.height * k)) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1 respectFlipped:YES
+                  hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}]; });
 }
 
 // ---------------------------------------------------------------- the view
-/* A group's button opens it as a panel over the window, with Back where Quit was; Key Guide and Updates run their own. */
+/* The window, dressed as the game is: its intro, its own screens and the store's key art and screenshots drifting and
+ * crossfading behind it, smoke rolling and dust drifting, far guns flashing on the horizon, its logo, an operator in a
+ * gun-sight's frame (night-vision lines, range ticks), dark plates with the menus' green (amber in Delta Force 2) corner
+ * brackets. The Controls row is a card per scheme; each group of settings is a tile (Display, Multiplayer, Key Guide,
+ * Updates) that opens as a panel over the window, with Back where Quit was. */
 @interface DSSection : NSObject
 @property NSString *title; @property NSArray<DSRow *> *rows;
 @property (copy) void (^activate)(void); @property (copy) NSString *(^summary)(void);
@@ -42,71 +103,102 @@ static NSFont *body(CGFloat size, BOOL bold)
 
 @interface DSLaunchView : NSView
 @property NSArray<DSRow *> *top; @property NSArray<DSSection *> *sections; @property NSInteger open;   /* the open group, -1 none */
-@property NSInteger focus; @property NSInteger hover; @property NSInteger pressed;
-@property NSImage *backdrop, *logo, *shot; @property NSString *note;
+@property NSInteger focus; @property NSInteger hover; @property NSInteger pressed; @property BOOL keyed;   /* keyed: the focus ring shows */
+@property NSImage *banner, *stone, *logo, *wood, *woodHover, *woodDown; @property NSString *note;
+@property NSArray<NSImage *> *scenes, *cards; @property NSImage *portrait; @property CGFloat portraitFx, portraitFy, portraitZ;
+@property double t; @property NSMutableDictionary *cache; @property NSInteger artGen;   /* pictures drawn once (cleared when the art changes) */
 @property (copy) void (^onPlay)(void); @property (copy) void (^onQuit)(void); @property (copy) void (^onChange)(void);
+@property (copy) void (^onSaves)(void); @property (copy) void (^onFiles)(void); @property NSString *place, *maker, *blurb;
 @end
 
-enum { HIT_NONE = -1, HIT_PLAY = 100, HIT_QUIT = 101, HIT_BACK = 102, HIT_SECTION = 200 };   /* rows: 10*row + 0 (left arrow) / 1 (value) / 2 (right arrow) */
-enum { BANNER_H = 252, TOP_Y = 270 };
+/* hit codes: rows in an open group 10*row + 0 (left arrow) / 1 (value) / 2 (right arrow); the cards, the tiles */
+enum { HIT_NONE = -1, HIT_PLAY = 100, HIT_QUIT = 101, HIT_BACK = 102, HIT_SAVES = 103, HIT_FILES = 104, HIT_SECTION = 200, HIT_CARD = 300 };
+/* the keyboard's places at the top level: the cards (0), the tiles (1..), then Saves, Game Files, Quit, Play */
+enum { NBOTTOM = 4 };
 
 @implementation DSLaunchView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (NSArray<DSRow *> *)rows { return self.open >= 0 ? self.sections[self.open].rows : self.top; }
-- (NSInteger)items { return (NSInteger)self.rows.count + (self.open >= 0 ? 0 : (NSInteger)self.sections.count); }   /* what the keyboard moves between */
-- (NSRect)flyRect   /* an open group's panel: above Back and Play */
+- (NSInteger)firstTile { return (NSInteger)self.top.count; }
+- (NSInteger)firstBottom { return (NSInteger)self.top.count + (NSInteger)self.sections.count; }
+- (NSInteger)items { return self.open >= 0 ? (NSInteger)self.rows.count : self.firstBottom + NBOTTOM; }   /* what the keyboard moves between */
+/* ---- layout (points; the view is 980 x 660) ---- */
+- (CGFloat)scale { return self.window ? self.window.backingScaleFactor : 2; }
+- (NSRect)titleBox { return NSMakeRect(48, 26, 504, 150); }
+- (NSRect)portraitRect { return NSMakeRect(self.bounds.size.width - 48 - 300, 50, 300, 372); }
+- (NSRect)cardRect:(NSInteger)k { NSInteger n = MAX(1, (NSInteger)self.top.firstObject.choices.count); CGFloat gap = 14, w = (504 - (n - 1) * gap) / n; return NSMakeRect(48 + k * (w + gap), 300, w, 122); }
+- (NSRect)sectionRect:(NSInteger)i { NSInteger n = MAX(1, (NSInteger)self.sections.count); CGFloat gap = 12, w = (self.bounds.size.width - 96 - (n - 1) * gap) / n; return NSMakeRect(48 + i * (w + gap), 462, w, 84); }
+- (NSRect)savesRect { return NSMakeRect(48, 576, 112, 40); }
+- (NSRect)filesRect { return NSMakeRect(48 + 122, 576, 136, 40); }
+- (NSRect)playRect { CGFloat W = self.bounds.size.width; return NSMakeRect(W - 48 - 236, 566, 236, 58); }
+- (NSRect)quitRect { CGFloat W = self.bounds.size.width; return NSMakeRect(W - 48 - 236 - 14 - 176, 568, 176, 54); }
+- (NSRect)flyRect { NSRect b = self.bounds; return NSMakeRect(48, 34, b.size.width - 96, 516); }   /* an open group's panel, above Back and Play */
+- (NSRect)rowRect:(NSInteger)k { NSRect f = self.flyRect; return NSMakeRect(f.origin.x + 44, f.origin.y + 80 + 68 * k, f.size.width - 88, 60); }
+- (NSRect)arrow:(NSInteger)k right:(BOOL)right { NSRect r = [self rowRect:k]; return NSMakeRect(right ? NSMaxX(r) - 34 : NSMaxX(r) - 340, r.origin.y + 4, 30, 30); }
+- (NSRect)valueRect:(NSInteger)k { NSRect r = [self rowRect:k]; return NSMakeRect(NSMaxX(r) - 304, r.origin.y + 7, 266, 30); }
+/* the rect of a keyboard place at the top level */
+- (NSRect)placeRect:(NSInteger)f
 {
-    NSRect b = self.bounds; CGFloat h = b.size.height - 268, need = 80 + 74 * (CGFloat)(self.open >= 0 ? self.sections[self.open].rows.count : 0);
-    CGFloat grow = MIN(MAX(need - h, 0), 60);
-    return NSMakeRect(40, 168 - grow, b.size.width - 80, h + grow);
+    if (f < self.firstTile) return NSUnionRect([self cardRect:0], [self cardRect:(NSInteger)self.top.firstObject.choices.count - 1]);
+    if (f < self.firstBottom) return [self sectionRect:f - self.firstTile];
+    switch (f - self.firstBottom) { case 0: return self.savesRect; case 1: return self.filesRect; case 2: return self.quitRect; default: return self.playRect; }
 }
-- (NSRect)rowRect:(NSInteger)k { CGFloat y = self.open >= 0 ? self.flyRect.origin.y + 70 : TOP_Y + 14; return NSMakeRect(70, y + 74 * k, self.bounds.size.width - 140, 64); }
-- (NSRect)arrow:(NSInteger)k right:(BOOL)right { NSRect r = [self rowRect:k]; return NSMakeRect(right ? NSMaxX(r) - 34 : NSMaxX(r) - 330, r.origin.y + 6, 30, 30); }
-- (NSRect)valueRect:(NSInteger)k { NSRect r = [self rowRect:k]; return NSMakeRect(NSMaxX(r) - 300, r.origin.y + 7, 262, 30); }
-- (NSRect)sectionRect:(NSInteger)i
-{
-    NSInteger n = (NSInteger)self.sections.count, per = 2, line = i / per, inLine = MIN(per, n - line * per), col = i % per;
-    CGFloat w = 290, g = 28, x0 = (self.bounds.size.width - (inLine * w + (inLine - 1) * g)) / 2;
-    return NSMakeRect(x0 + col * (w + g), TOP_Y + 74 * self.top.count + 44 + line * 100, w, 54);
-}
-- (NSRect)playRect { NSRect b = self.bounds; return NSMakeRect(NSMidX(b) + 12, b.size.height - 80, 220, 52); }
-- (NSRect)quitRect { NSRect b = self.bounds; return NSMakeRect(NSMidX(b) - 232, b.size.height - 80, 220, 52); }
 - (NSInteger)hit:(NSPoint)p
 {
     if (NSPointInRect(p, self.playRect)) return HIT_PLAY;
     if (NSPointInRect(p, self.quitRect)) return self.open >= 0 ? HIT_BACK : HIT_QUIT;
-    if (self.open < 0) for (NSInteger i = 0; i < (NSInteger)self.sections.count; i++) if (NSPointInRect(p, [self sectionRect:i])) return HIT_SECTION + i;
+    if (self.open < 0) {
+        if (NSPointInRect(p, self.savesRect)) return HIT_SAVES;
+        if (NSPointInRect(p, self.filesRect)) return HIT_FILES;
+        for (NSInteger i = 0; i < (NSInteger)self.sections.count; i++) if (NSPointInRect(p, [self sectionRect:i])) return HIT_SECTION + i;
+        for (NSInteger k = 0; k < (NSInteger)self.top.firstObject.choices.count; k++) if (NSPointInRect(p, [self cardRect:k])) return HIT_CARD + k;
+        return HIT_NONE;
+    }
     for (NSInteger k = 0; k < (NSInteger)self.rows.count; k++) {
         if (NSPointInRect(p, [self arrow:k right:NO])) return 10 * k;
         if (NSPointInRect(p, [self arrow:k right:YES])) return 10 * k + 2;
         if (NSPointInRect(p, [self valueRect:k])) return 10 * k + 1;
     }
-    if (self.open >= 0 && !NSPointInRect(p, self.flyRect)) return HIT_BACK;   /* a click outside the panel closes it */
+    if (!NSPointInRect(p, self.flyRect)) return HIT_BACK;            /* a click outside the panel closes it */
     return HIT_NONE;
 }
 - (void)openSection:(NSInteger)i
 {
-    DSSection *s = self.sections[i]; self.focus = (NSInteger)self.top.count + i;
+    DSSection *s = self.sections[i]; self.focus = self.firstTile + i;
     if (s.activate) { s.activate(); self.needsDisplay = YES; return; }
     self.open = i; self.focus = 0; self.hover = HIT_NONE; self.needsDisplay = YES;
 }
-- (void)closeSection { if (self.open < 0) return; self.focus = (NSInteger)self.top.count + self.open; self.open = -1; self.hover = HIT_NONE; self.needsDisplay = YES; }
+- (void)closeSection { if (self.open < 0) return; self.focus = self.firstTile + self.open; self.open = -1; self.hover = HIT_NONE; self.needsDisplay = YES; }
+- (void)chooseCard:(NSInteger)k
+{
+    DSRow *r = self.top.firstObject; if (!r || k == r.index) return;
+    NSInteger previous = r.index; r.index = k; self.needsDisplay = YES;
+    if (r.didStep) r.didStep(previous);
+    if (self.onChange) self.onChange();
+}
 - (void)updateTrackingAreas
 {
     for (NSTrackingArea *t in self.trackingAreas) [self removeTrackingArea:t];
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds options:NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil]];
 }
 - (void)mouseMoved:(NSEvent *)e { NSInteger h = [self hit:[self convertPoint:e.locationInWindow fromView:nil]]; if (h != self.hover) { self.hover = h; self.needsDisplay = YES; } }
-- (void)mouseDown:(NSEvent *)e { self.pressed = [self hit:[self convertPoint:e.locationInWindow fromView:nil]]; self.needsDisplay = YES; }
+- (void)mouseDown:(NSEvent *)e { self.pressed = [self hit:[self convertPoint:e.locationInWindow fromView:nil]]; self.keyed = NO; self.needsDisplay = YES; }
 - (void)mouseUp:(NSEvent *)e
 {
     NSInteger h = [self hit:[self convertPoint:e.locationInWindow fromView:nil]], p = self.pressed; self.pressed = HIT_NONE; self.needsDisplay = YES;
     if (h != p || h == HIT_NONE) return;
+    [self press:h];
+}
+- (void)press:(NSInteger)h
+{
     if (h == HIT_PLAY) { if (self.onPlay) self.onPlay(); return; }
     if (h == HIT_QUIT) { if (self.onQuit) self.onQuit(); return; }
     if (h == HIT_BACK) { [self closeSection]; return; }
+    if (h == HIT_SAVES) { if (self.onSaves) self.onSaves(); return; }
+    if (h == HIT_FILES) { if (self.onFiles) self.onFiles(); return; }
+    if (h >= HIT_CARD) { self.focus = 0; [self chooseCard:h - HIT_CARD]; return; }
     if (h >= HIT_SECTION) { [self openSection:h - HIT_SECTION]; return; }
     NSInteger k = h / 10; self.focus = k;
     if (self.rows[k].activate) { self.rows[k].activate(); self.needsDisplay = YES; return; }
@@ -114,168 +206,461 @@ enum { BANNER_H = 252, TOP_Y = 270 };
 }
 - (void)step:(NSInteger)k by:(NSInteger)dir
 {
-    if (k >= (NSInteger)self.rows.count) { NSInteger n = [self items]; self.focus = (self.focus + dir + n) % n; self.needsDisplay = YES; return; }   /* the group buttons */
     DSRow *r = self.rows[k]; NSInteger n = (NSInteger)r.choices.count;
     if (r.activate) { r.activate(); self.needsDisplay = YES; return; }
-    NSInteger previous = r.index; r.index = (r.index + dir + n) % n;
+    NSInteger previous = r.index; r.index = (r.index + dir + n) % n; self.needsDisplay = YES;
     if (r.didStep) r.didStep(previous);
-    self.needsDisplay = YES;
     if (self.onChange) self.onChange();
+}
+/* one step from the keyboard or a controller. An open group: up and down move between its rows, left and right change
+ * the row. The top level: the cards (left and right choose), the tiles and the buttons along their rows (round), up and
+ * down to the nearest of the next row. Return: the cards play, a tile opens, a button presses. */
+enum { NAV_LEFT = 1, NAV_RIGHT, NAV_UP, NAV_DOWN, NAV_OK, NAV_BACK, NAV_PLAY };
+- (void)nav:(int)n
+{
+    self.keyed = YES; self.needsDisplay = YES;
+    if (n == NAV_PLAY) { if (self.onPlay) self.onPlay(); return; }
+    if (self.open >= 0) {
+        NSInteger rc = (NSInteger)self.rows.count;
+        switch (n) {
+        case NAV_BACK: [self closeSection]; return;
+        case NAV_UP: self.focus = (self.focus + rc - 1) % rc; return;
+        case NAV_DOWN: self.focus = (self.focus + 1) % rc; return;
+        case NAV_LEFT: case NAV_RIGHT: [self step:self.focus by:n == NAV_LEFT ? -1 : 1]; return;
+        case NAV_OK: if (self.rows[self.focus].activate) { self.rows[self.focus].activate(); return; } [self closeSection]; return;
+        }
+        return;
+    }
+    NSInteger f = self.focus, t0 = self.firstTile, b0 = self.firstBottom, end = b0 + NBOTTOM;
+    int row = f < t0 ? 0 : f < b0 ? 1 : 2;
+    switch (n) {
+    case NAV_BACK: if (self.onQuit) self.onQuit(); return;
+    case NAV_OK:
+        if (row == 0) { if (self.onPlay) self.onPlay(); return; }
+        if (row == 1) { [self openSection:f - t0]; return; }
+        { static const NSInteger codes[NBOTTOM] = {HIT_SAVES, HIT_FILES, HIT_QUIT, HIT_PLAY}; [self press:codes[f - b0]]; } return;
+    case NAV_LEFT: case NAV_RIGHT: {
+        NSInteger d = n == NAV_LEFT ? -1 : 1;
+        if (row == 0) { DSRow *r = self.top.firstObject; NSInteger c = (NSInteger)r.choices.count; [self chooseCard:(r.index + d + c) % c]; return; }
+        NSInteger lo = row == 1 ? t0 : b0, hi = row == 1 ? b0 : end;
+        self.focus = lo + (f - lo + d + (hi - lo)) % (hi - lo); return; }
+    case NAV_UP: case NAV_DOWN: {
+        int to = row + (n == NAV_DOWN ? 1 : -1); if (to < 0 || to > 2) return;
+        NSInteger lo = to == 0 ? 0 : to == 1 ? t0 : b0, hi = to == 0 ? t0 : to == 1 ? b0 : end, best = lo; CGFloat x = NSMidX([self placeRect:f]), bd = 1e9;
+        for (NSInteger i = lo; i < hi; i++) { CGFloat dd = fabs(NSMidX([self placeRect:i]) - x); if (dd < bd) { bd = dd; best = i; } }
+        self.focus = best; return; }
+    }
 }
 - (void)keyDown:(NSEvent *)e
 {
-    NSInteger n = [self items], rc = (NSInteger)self.rows.count;
     switch (e.keyCode) {
-    case 0x24: case 0x4c:                                                /* Return, Enter */
-        if (self.focus >= rc) { [self openSection:self.focus - rc]; return; }
-        if (self.rows[self.focus].activate) { self.rows[self.focus].activate(); self.needsDisplay = YES; return; }
-        if (self.open >= 0) { [self closeSection]; return; }
-        if (self.onPlay) self.onPlay(); return;
-    case 0x35: if (self.open >= 0) { [self closeSection]; return; }      /* Escape */
-               if (self.onQuit) self.onQuit(); return;
-    case 0x7e: self.focus = (self.focus + n - 1) % n; self.needsDisplay = YES; return;
-    case 0x7d: self.focus = (self.focus + 1) % n; self.needsDisplay = YES; return;
-    case 0x7b: [self step:self.focus by:-1]; return;
-    case 0x7c: [self step:self.focus by:1]; return;
+    case 0x24: case 0x4c: case 0x31: [self nav:NAV_OK]; return;       /* Return, Enter, Space */
+    case 0x35: [self nav:NAV_BACK]; return;                            /* Escape */
+    case 0x7e: [self nav:NAV_UP]; return;
+    case 0x7d: [self nav:NAV_DOWN]; return;
+    case 0x7b: [self nav:NAV_LEFT]; return;
+    case 0x7c: [self nav:NAV_RIGHT]; return;
+    case 0x23: [self nav:NAV_PLAY]; return;                            /* P */
     }
     [super keyDown:e];
 }
-static void draw_text(NSString *s, NSFont *f, NSColor *c, NSRect r, NSTextAlignment al, NSShadow *sh, CGFloat kern)
+static void draw_text(NSString *s, NSFont *f, NSColor *c, NSRect r, NSTextAlignment al, NSShadow *sh)
 {
     NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new]; ps.alignment = al; ps.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSMutableDictionary *a = [@{NSFontAttributeName: f, NSForegroundColorAttributeName: c, NSParagraphStyleAttributeName: ps, NSKernAttributeName: @(kern)} mutableCopy];
+    NSMutableDictionary *a = [@{NSFontAttributeName: f, NSForegroundColorAttributeName: c, NSParagraphStyleAttributeName: ps} mutableCopy];
     if (sh) a[NSShadowAttributeName] = sh;
     [s drawInRect:r withAttributes:a];
 }
-/* corner brackets, like the targeting marks of the game's HUD */
-static void brackets(NSRect r, CGFloat len, CGFloat w, NSColor *c)
+static CGFloat ktext(NSString *s, NSFont *f, NSColor *c, CGFloat kern, NSPoint at, NSTextAlignment al)   /* kerned, one line; its width */
 {
-    [c setStroke]; NSBezierPath *p = [NSBezierPath bezierPath]; p.lineWidth = w; p.lineCapStyle = NSLineCapStyleSquare;
-    CGFloat x0 = r.origin.x, y0 = r.origin.y, x1 = NSMaxX(r), y1 = NSMaxY(r);
-    [p moveToPoint:NSMakePoint(x0, y0 + len)]; [p lineToPoint:NSMakePoint(x0, y0)]; [p lineToPoint:NSMakePoint(x0 + len, y0)];
-    [p moveToPoint:NSMakePoint(x1 - len, y0)]; [p lineToPoint:NSMakePoint(x1, y0)]; [p lineToPoint:NSMakePoint(x1, y0 + len)];
-    [p moveToPoint:NSMakePoint(x1, y1 - len)]; [p lineToPoint:NSMakePoint(x1, y1)]; [p lineToPoint:NSMakePoint(x1 - len, y1)];
-    [p moveToPoint:NSMakePoint(x0 + len, y1)]; [p lineToPoint:NSMakePoint(x0, y1)]; [p lineToPoint:NSMakePoint(x0, y1 - len)];
-    [p stroke];
+    NSAttributedString *a = [[NSAttributedString alloc] initWithString:s attributes:@{NSFontAttributeName: f, NSForegroundColorAttributeName: c, NSKernAttributeName: @(kern)}];
+    CGFloat w = a.size.width - kern;
+    [a drawAtPoint:NSMakePoint(al == NSTextAlignmentCenter ? at.x - w / 2 : al == NSTextAlignmentRight ? at.x - w : at.x, at.y)];
+    return w;
 }
-static void fill_over(NSRect r) { NSRectFillUsingOperation(r, NSCompositingOperationSourceOver); }
+static void corner(NSPoint c, CGFloat sx, CGFloat sy, CGFloat len, NSColor *col);
+static NSShadow *drop(CGFloat blur, CGFloat a) { NSShadow *sh = [NSShadow new]; sh.shadowColor = [NSColor colorWithWhite:0 alpha:a]; sh.shadowOffset = NSMakeSize(0, -1.5); sh.shadowBlurRadius = blur; return sh; }
+- (void)drawTitle:(NSRect)r
+{
+    /* the name when the game's logo isn't there: brushed steel letters, a dark rim, a drop shadow */
+    NSString *t = @DS2_TITLE; NSFont *f = cp(54, YES);
+    NSDictionary *at = @{NSFontAttributeName: f, NSKernAttributeName: @3};
+    NSSize sz = [t sizeWithAttributes:at]; NSPoint o = NSMakePoint(NSMidX(r) - sz.width / 2, NSMidY(r) - sz.height / 2 - 2);
+    NSShadow *sh = [NSShadow new]; sh.shadowColor = [NSColor colorWithWhite:0 alpha:0.85]; sh.shadowOffset = NSMakeSize(0, -3); sh.shadowBlurRadius = 5;
+    NSMutableDictionary *rim = [at mutableCopy]; rim[NSStrokeColorAttributeName] = rgb(0.10, 0.11, 0.08, 1); rim[NSStrokeWidthAttributeName] = @(9); rim[NSShadowAttributeName] = sh;
+    rim[NSForegroundColorAttributeName] = rgb(0.10, 0.11, 0.08, 1);
+    [t drawAtPoint:o withAttributes:rim];
+    /* silver fill: the glyphs as a clip, a vertical gradient through it */
+    NSImage *mask = [NSImage imageWithSize:sz flipped:NO drawingHandler:^BOOL(NSRect dst) {
+        NSMutableDictionary *m = [at mutableCopy]; m[NSForegroundColorAttributeName] = NSColor.whiteColor; [t drawAtPoint:NSZeroPoint withAttributes:m];
+        NSGradient *g = [[NSGradient alloc] initWithColorsAndLocations:[NSColor colorWithWhite:0.98 alpha:1], 0.0, [NSColor colorWithWhite:0.72 alpha:1], 0.45,
+                         [NSColor colorWithWhite:0.42 alpha:1], 0.5, [NSColor colorWithWhite:0.86 alpha:1], 0.8, [NSColor colorWithWhite:0.6 alpha:1], 1.0, nil];
+        [[NSGraphicsContext currentContext] setCompositingOperation:NSCompositingOperationSourceIn];
+        [g drawInRect:dst angle:90];
+        return YES;
+    }];
+    [mask drawInRect:NSMakeRect(o.x, o.y, sz.width, sz.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+}
+/* a button: a dark plate with the menus' corner brackets (Play: lit in the accent colour), lighter when pointed at */
 - (void)drawButton:(NSRect)r title:(NSString *)title code:(NSInteger)code primary:(BOOL)primary
 {
-    BOOL hot = self.hover == code, down = self.pressed == code;
-    NSColor *fill = down ? [accent() colorWithAlphaComponent:0.45] : hot ? [accent() colorWithAlphaComponent:0.28] : primary ? [accent_dim() colorWithAlphaComponent:0.35] : [NSColor colorWithWhite:0 alpha:0.6];
-    [fill setFill]; fill_over(r);
-    [(primary || hot ? accent() : accent_dim()) setStroke]; NSBezierPath *b = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 0.5, 0.5)]; b.lineWidth = 1; [b stroke];
-    brackets(NSInsetRect(r, -4, -4), 10, 2, primary || hot ? accent() : accent_dim());
+    BOOL foc = self.keyed && self.open < 0 && [self placeRect:self.focus].origin.x == r.origin.x && [self placeRect:self.focus].origin.y == r.origin.y;
+    NSImage *img = self.pressed == code ? (self.woodDown ?: self.wood) : self.hover == code || foc ? (self.woodHover ?: self.wood) : self.wood;
+    if (img) [img drawInRect:r fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
+    else {
+        CGFloat lift = self.pressed == code ? -0.02 : self.hover == code || foc ? 0.05 : 0;
+        NSGradient *g = primary ? [[NSGradient alloc] initWithColorsAndLocations:[gold() blendedColorWithFraction:0.35 - lift ofColor:NSColor.blackColor], 0.0, [gold() blendedColorWithFraction:0.62 ofColor:NSColor.blackColor], 1.0, nil]
+                                : [[NSGradient alloc] initWithStartingColor:rgb(0.15 + lift, 0.16 + lift, 0.13 + lift, 0.95) endingColor:rgb(0.06 + lift, 0.07 + lift, 0.05 + lift, 0.95)];
+        [g drawInRect:NSInsetRect(r, 1, 1) angle:self.pressed == code ? 90 : -90];
+        [(foc ? parchment() : [gold() colorWithAlphaComponent:primary ? 1 : 0.6]) setStroke]; NSBezierPath *p = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 1, 1)]; p.lineWidth = foc ? 2 : 1; [p stroke];
+        for (int k = 0; k < 4; k++) corner(NSMakePoint(k % 2 ? NSMaxX(r) - 3 : r.origin.x + 3, k / 2 ? NSMaxY(r) - 3 : r.origin.y + 3), k % 2 ? -1 : 1, k / 2 ? -1 : 1, 10, primary ? parchment() : gold());
+    }
     NSShadow *sh = [NSShadow new]; sh.shadowColor = [NSColor colorWithWhite:0 alpha:0.9]; sh.shadowOffset = NSMakeSize(0, -1.5); sh.shadowBlurRadius = 2;
-    NSFont *f = din(primary ? 30 : 26); NSDictionary *at = @{NSFontAttributeName: f, NSForegroundColorAttributeName: hot || primary ? NSColor.whiteColor : text_c(), NSShadowAttributeName: sh, NSKernAttributeName: @4};
-    NSSize sz = [title sizeWithAttributes:at];   /* the capitals centred on the button */
+    NSColor *c = primary ? rgb(0.04, 0.05, 0.03, 1) : self.hover == code || foc ? parchment() : rgb(0.84, 0.86, 0.80, 1);
+    /* the capitals centred on the button (the line's own box sits them high: it leaves room below for descenders) */
+    NSFont *f = cp(primary ? 28 : 20, YES); NSDictionary *at = primary ? @{NSFontAttributeName: f, NSForegroundColorAttributeName: c, NSKernAttributeName: @6}
+                                                                    : @{NSFontAttributeName: f, NSForegroundColorAttributeName: c, NSShadowAttributeName: sh, NSKernAttributeName: @3};
+    NSSize sz = [title sizeWithAttributes:at];
     [title drawAtPoint:NSMakePoint(NSMidX(r) - sz.width / 2, round(NSMidY(r) + f.capHeight / 2 - f.ascender)) withAttributes:at];
 }
 - (void)drawArrow:(NSRect)r right:(BOOL)right lit:(BOOL)lit
 {
-    NSBezierPath *p = [NSBezierPath bezierPath]; CGFloat x0 = r.origin.x + 9, x1 = NSMaxX(r) - 9, y0 = r.origin.y + 7, y1 = NSMaxY(r) - 7, ym = NSMidY(r);
+    NSBezierPath *p = [NSBezierPath bezierPath]; CGFloat x0 = r.origin.x + 7, x1 = NSMaxX(r) - 7, y0 = r.origin.y + 6, y1 = NSMaxY(r) - 6, ym = NSMidY(r);
     if (right) { [p moveToPoint:NSMakePoint(x0, y0)]; [p lineToPoint:NSMakePoint(x1, ym)]; [p lineToPoint:NSMakePoint(x0, y1)]; }
     else { [p moveToPoint:NSMakePoint(x1, y0)]; [p lineToPoint:NSMakePoint(x0, ym)]; [p lineToPoint:NSMakePoint(x1, y1)]; }
-    [p closePath]; [(lit ? NSColor.whiteColor : accent()) setFill]; [p fill];
+    [p closePath];
+    NSGradient *g = [[NSGradient alloc] initWithStartingColor:[NSColor colorWithWhite:lit ? 1.0 : 0.88 alpha:1] endingColor:[NSColor colorWithWhite:lit ? 0.7 : 0.45 alpha:1]];
+    [g drawInBezierPath:p angle:90];
+    [rgb(0.55, 0.3, 0.14, 1) setStroke]; p.lineWidth = 1.5; [p stroke];
 }
-- (void)drawRows:(NSShadow *)sh
+static void rivet(CGFloat x, CGFloat y, CGFloat s)
 {
-    for (NSInteger k = 0; k < (NSInteger)self.rows.count; k++) {
-        DSRow *row = self.rows[k]; NSRect r = [self rowRect:k]; NSDictionary *ch = row.choices[row.index];
-        if (k == self.focus) { [[accent() colorWithAlphaComponent:0.12] setFill]; fill_over(NSInsetRect(r, -10, -2)); [accent() setFill]; NSRectFill(NSMakeRect(r.origin.x - 10, r.origin.y - 2, 3, r.size.height + 4)); }
-        draw_text(row.title.uppercaseString, din(24), accent(), NSMakeRect(r.origin.x + 4, r.origin.y + 10, 300, 30), NSTextAlignmentLeft, sh, 2);
-        [self drawArrow:[self arrow:k right:NO] right:NO lit:self.hover == 10 * k];
-        [self drawArrow:[self arrow:k right:YES] right:YES lit:self.hover == 10 * k + 2];
-        draw_text(ch[@"label"], body(20, YES), self.hover == 10 * k + 1 ? NSColor.whiteColor : text_c(), [self valueRect:k], NSTextAlignmentCenter, sh, 0.5);
-        draw_text(ch[@"note"] ?: @"", body(12.5, NO), dim(), NSMakeRect(NSMaxX(r) - 340, r.origin.y + 40, 350, 18), NSTextAlignmentCenter, nil, 0);
-        if (k + 1 < (NSInteger)self.rows.count) { [[accent_dim() colorWithAlphaComponent:0.35] setFill]; fill_over(NSMakeRect(r.origin.x, NSMaxY(r) + 5, r.size.width, 1)); }
+    NSRect d = NSMakeRect(x - s, y - s, 2 * s, 2 * s);
+    NSGradient *g = [[NSGradient alloc] initWithColorsAndLocations:rgb(0.98, 0.86, 0.55, 1), 0.0, rgb(0.62, 0.42, 0.16, 1), 0.6, rgb(0.25, 0.15, 0.05, 1), 1.0, nil];
+    [g drawInBezierPath:[NSBezierPath bezierPathWithOvalInRect:d] relativeCenterPosition:NSMakePoint(-0.35, 0.35)];
+}
+/* a riveted iron band around a plaque, like the frames of the game's menus */
+- (void)drawIronFrame:(NSRect)r
+{
+    NSBezierPath *outer = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 3, 3)];
+    outer.lineWidth = 7; [[NSColor colorWithWhite:0.08 alpha:1] setStroke]; [outer stroke];
+    outer.lineWidth = 5; [rgb(0.45, 0.46, 0.47, 1) setStroke]; [outer stroke];
+    NSBezierPath *hi = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 1.5, 1.5)]; hi.lineWidth = 1; [[NSColor colorWithWhite:0.78 alpha:0.8] setStroke]; [hi stroke];
+    NSBezierPath *lo = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 6, 6)]; lo.lineWidth = 1.2; [[NSColor colorWithWhite:0.05 alpha:0.9] setStroke]; [lo stroke];
+    for (CGFloat x = r.origin.x + 14; x <= NSMaxX(r) - 13; x += (r.size.width - 28) / 8) { rivet(x, r.origin.y + 3.5, 4); rivet(x, NSMaxY(r) - 3.5, 4); }
+    for (CGFloat y = r.origin.y + 14 + (r.size.height - 28) / 6; y < NSMaxY(r) - 20; y += (r.size.height - 28) / 6) { rivet(r.origin.x + 3.5, y, 4); rivet(NSMaxX(r) - 3.5, y, 4); }
+}
+/* a gilded corner: an L of brass with a stud, as the game's inventory and dialogue frames have */
+static void corner(NSPoint c, CGFloat sx, CGFloat sy, CGFloat len, NSColor *col)
+{
+    NSBezierPath *p = [NSBezierPath bezierPath]; p.lineWidth = 2; p.lineCapStyle = NSLineCapStyleSquare;
+    [p moveToPoint:NSMakePoint(c.x, c.y + sy * len)]; [p lineToPoint:c]; [p lineToPoint:NSMakePoint(c.x + sx * len, c.y)];
+    [col setStroke]; [p stroke];
+    [col setFill]; NSRectFill(NSMakeRect(c.x + sx * 4 - 1.5, c.y + sy * 4 - 1.5, 3, 3));   /* a rivet's square */
+}
+/* a panel: dark olive steel, translucent over the backdrop, a hairline and the menus' corner brackets */
+- (void)plate:(NSRect)r lit:(CGFloat)lit edge:(NSColor *)edge
+{
+    NSGradient *g = [[NSGradient alloc] initWithColorsAndLocations:rgb(0.09, 0.10, 0.08, 0.84), 0.0, rgb(0.035, 0.04, 0.03, 0.90), 1.0, nil];
+    [g drawInRect:r angle:-90];
+    if (lit > 0) {
+        NSGradient *w = [[NSGradient alloc] initWithColorsAndLocations:[gold() colorWithAlphaComponent:0.20 * lit], 0.0, [gold() colorWithAlphaComponent:0.03 * lit], 1.0, nil];
+        [w drawInRect:r angle:-90];
     }
+    [(edge ?: [gold() colorWithAlphaComponent:0.38]) setStroke];
+    NSBezierPath *p = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 0.5, 0.5)]; p.lineWidth = edge ? 1.5 : 1; [p stroke];
+    [[gold() colorWithAlphaComponent:0.12] setStroke];
+    NSBezierPath *q = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 4.5, 4.5)]; q.lineWidth = 1; [q stroke];
+    NSColor *cc = edge ?: [gold() colorWithAlphaComponent:0.75];
+    for (int k = 0; k < 4; k++) corner(NSMakePoint(k % 2 ? NSMaxX(r) - 2 : r.origin.x + 2, k / 2 ? NSMaxY(r) - 2 : r.origin.y + 2), k % 2 ? -1 : 1, k / 2 ? -1 : 1, 12, cc);
 }
-- (void)drawPanel:(NSRect)panel
+/* a thin brass rule with a diamond in the middle */
+static void rule(CGFloat x0, CGFloat x1, CGFloat y, CGFloat alpha)
 {
-    [[NSColor colorWithWhite:0 alpha:0.62] setFill]; fill_over(panel);
-    [[accent_dim() colorWithAlphaComponent:0.8] setStroke]; NSBezierPath *bp = [NSBezierPath bezierPathWithRect:NSInsetRect(panel, 0.5, 0.5)]; bp.lineWidth = 1; [bp stroke];
-    brackets(NSInsetRect(panel, -5, -5), 18, 2.5, accent());
+    CGFloat m = (x0 + x1) / 2;
+    [[[NSGradient alloc] initWithColors:@[rgb(0.86, 0.77, 0.55, 0), rgb(0.86, 0.77, 0.55, alpha)]] drawInRect:NSMakeRect(x0, y - 0.5, m - 9 - x0, 1) angle:0];
+    [[[NSGradient alloc] initWithColors:@[rgb(0.86, 0.77, 0.55, alpha), rgb(0.86, 0.77, 0.55, 0)]] drawInRect:NSMakeRect(m + 9, y - 0.5, x1 - m - 9, 1) angle:0];
+    NSBezierPath *d = [NSBezierPath bezierPath];
+    [d moveToPoint:NSMakePoint(m, y - 4.5)]; [d lineToPoint:NSMakePoint(m + 4.5, y)]; [d lineToPoint:NSMakePoint(m, y + 4.5)]; [d lineToPoint:NSMakePoint(m - 4.5, y)]; [d closePath];
+    [rgb(0.86, 0.77, 0.55, alpha) setFill]; [d fill];
 }
-/* an image filling a rectangle, its aspect kept (cropped), at the given share of its own centre */
-static void draw_cover(NSImage *img, NSRect r, CGFloat fraction)
+/* ---- the moving part ---- */
+/* the backdrop: the slides, each drifting from when it starts fading in until it has faded out (no jump at a handover);
+ * a wide one (the key art) pans across */
+- (void)backdrop
 {
-    NSSize is = img.size; CGFloat sc = MAX(r.size.width / is.width, r.size.height / is.height), w = r.size.width / sc, h = r.size.height / sc;
-    [img drawInRect:r fromRect:NSMakeRect((is.width - w) / 2, (is.height - h) / 2, w, h) operation:NSCompositingOperationSourceOver fraction:fraction
-     respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
+    NSArray<NSImage *> *sc = self.scenes; NSUInteger n = sc.count; NSRect b = self.bounds; double tt = MAX(0.0, self.t);
+    if (!n) return;
+    double per = 8.5, fadeT = 1.8;
+    void (^slide)(NSUInteger, double, CGFloat) = ^(NSUInteger j, double local, CGFloat a) {
+        NSImage *im = sc[j % n]; double p = local / (per + fadeT), aspect = im.size.width / MAX(1.0, im.size.height);
+        CGFloat dir = (j % 2) ? 1 : -1, amp = aspect > 2.2 ? 0.40 : 0.10;
+        draw_fill_z(im, b, a, (CGFloat)(1.04 + 0.07 * p), (CGFloat)(0.5 + dir * amp * (p - 0.5)), (CGFloat)(0.45 + 0.05 * (p - 0.5)));
+    };
+    if (n == 1) { draw_fill_z(sc[0], b, 1, (CGFloat)(1.08 + 0.035 * sin(tt * 0.11)), (CGFloat)(0.5 + 0.06 * sin(tt * 0.07)), 0.45); return; }
+    NSUInteger k = (NSUInteger)(tt / per); double local = tt - (double)k * per;
+    if (local < fadeT && k > 0) { slide(k - 1, local + per, 1); slide(k, local, (CGFloat)(local / fadeT)); }
+    else slide(k, local, 1);
 }
-- (void)drawBanner:(NSRect)br shadow:(NSShadow *)sh
+/* a soft round glow (mist, the fire, a spark's halo), drawn once small: it is drawn scaled up, and blurry is right */
+- (NSImage *)sprite:(NSString *)key colors:(NSArray<NSColor *> *)cols
 {
-    [NSColor.blackColor setFill]; NSRectFill(br);
-    if (self.backdrop) draw_cover(self.backdrop, br, 1);
-    if (self.shot) {   /* the screenshot on the right, fading into the background towards the logo */
-        NSRect sr = NSMakeRect(br.size.width * 0.38, 0, br.size.width * 0.62, br.size.height);
-        NSImage *layer = [NSImage imageWithSize:sr.size flipped:YES drawingHandler:^BOOL(NSRect dst) {
-            draw_cover(self.shot, dst, 1);
-            NSGradient *fade = [[NSGradient alloc] initWithColorsAndLocations:[NSColor colorWithWhite:0 alpha:1], 0.0, [NSColor colorWithWhite:0 alpha:0.6], 0.25, [NSColor colorWithWhite:0 alpha:0], 0.55, nil];
-            [[NSGraphicsContext currentContext] setCompositingOperation:NSCompositingOperationDestinationOut];
-            [fade drawInRect:dst angle:0];
-            return YES;
-        }];
-        [layer drawInRect:sr fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    NSImage *c = self.cache[key]; if (c) return c;
+    c = offscreen(NSMakeSize(128, 128), 1, ^{
+        [[[NSGradient alloc] initWithColors:cols] drawFromCenter:NSMakePoint(64, 64) radius:0 toCenter:NSMakePoint(64, 64) radius:64 options:0]; });
+    self.cache[key] = c; return c;
+}
+static void draw_sprite(NSImage *img, NSPoint c, CGFloat rx, CGFloat ry, CGFloat alpha)
+{
+    if (alpha <= 0.002) return;
+    [img drawInRect:NSMakeRect(c.x - rx, c.y - ry, 2 * rx, 2 * ry) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:MIN(1, alpha) respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationLow)}];
+}
+/* the window's grade, drawn once: a red wash, dark on the left for the title, dark under the tiles, round the edges */
+- (NSImage *)grade
+{
+    NSImage *c = self.cache[@"grade"]; if (c) return c;
+    NSRect b = self.bounds;
+    c = offscreen(b.size, 1, ^{
+        [rgb(0.10, 0.12, 0.06, 0.12) setFill]; NSRectFillUsingOperation(b, NSCompositingOperationSourceOver);
+        NSGradient *side = [[NSGradient alloc] initWithColorsAndLocations:rgb(0.015, 0.02, 0.01, 0.74), 0.0, rgb(0.015, 0.02, 0.01, 0.40), 0.45, rgb(0.015, 0.02, 0.01, 0.06), 0.78, rgb(0.015, 0.02, 0.01, 0.02), 1.0, nil];
+        [side drawInRect:b angle:0];
+        NSGradient *low = [[NSGradient alloc] initWithColorsAndLocations:rgb(0, 0, 0, 0.18), 0.0, rgb(0, 0, 0, 0.0), 0.36, rgb(0.02, 0.025, 0.015, 0.45), 0.64, rgb(0.02, 0.025, 0.015, 0.90), 0.84, rgb(0.015, 0.02, 0.01, 0.96), 1.0, nil];
+        [low drawInRect:b angle:-90];
+        NSGradient *vig = [[NSGradient alloc] initWithStartingColor:rgb(0, 0, 0, 0) endingColor:rgb(0, 0, 0, 0.5)];
+        [vig drawInRect:b relativeCenterPosition:NSMakePoint(0.15, 0.1)];
+    });
+    self.cache[@"grade"] = c; return c;
+}
+/* the title, its fire behind it, drawn once: the game's own logo, else its name in silver and copper */
+- (NSImage *)title
+{
+    NSImage *c = self.cache[@"title"]; if (c) return c;
+    NSRect box = self.titleBox, out = NSInsetRect(box, -40, -40);
+    c = offscreen(out.size, self.scale, ^{
+        NSRect bx = NSOffsetRect(box, -out.origin.x, -out.origin.y);
+        if (self.logo) {
+            NSSize s = self.logo.size; CGFloat w = bx.size.width, h = w * s.height / s.width; if (h > bx.size.height) { h = bx.size.height; w = h * s.width / s.height; }
+            NSShadow *sh = [NSShadow new]; sh.shadowColor = rgb(0, 0, 0, 0.9); sh.shadowBlurRadius = 8; sh.shadowOffset = NSMakeSize(0, -3); [sh set];
+            [self.logo drawInRect:NSMakeRect(NSMidX(bx) - w / 2, NSMidY(bx) - h / 2, w, h) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
+        } else [self drawTitle:bx];
+    });
+    self.cache[@"title"] = c; return c;
+}
+/* the portrait in its frame (the frame drawn once, in the still part) */
+- (void)drawPortrait:(NSRect)in
+{
+    [NSGraphicsContext saveGraphicsState]; NSRectClip(in);
+    [rgb(0.03, 0.01, 0.01, 1) setFill]; NSRectFill(in);
+    if (self.portrait) draw_fill_z(self.portrait, in, 1, (CGFloat)(self.portraitZ + 0.02 * sin(self.t * 0.21)), (CGFloat)(self.portraitFx + 0.01 * sin(self.t * 0.13)), self.portraitFy);
+    else if (self.logo) {                                              /* no picture: the logo, in the fire */
+        draw_sprite([self sprite:@"fire" colors:@[ember(1), blood(0.5), rgb(0, 0, 0, 0)]], NSMakePoint(NSMidX(in), NSMidY(in)), 200, 200, 0.5);
+        NSSize s = self.logo.size; CGFloat w = in.size.width - 30, h = w * s.height / s.width;
+        [self.logo drawInRect:NSMakeRect(NSMidX(in) - w / 2, NSMidY(in) - h / 2 - 20, w, h) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
     }
-    NSGradient *shade = [[NSGradient alloc] initWithColorsAndLocations:[NSColor colorWithWhite:0 alpha:0.45], 0.0, [NSColor colorWithWhite:0 alpha:0.05], 0.5, [NSColor colorWithWhite:0 alpha:0.15], 1.0, nil];
-    [shade drawInRect:br angle:0];
-    /* the logo on the left, the subtitle under it */
-    NSRect lr = NSMakeRect(28, 16, 300, 186);
-    if (self.logo) {
-        CGFloat h = lr.size.height, w = h * self.logo.size.width / self.logo.size.height; if (w > lr.size.width) { w = lr.size.width; h = w * self.logo.size.height / self.logo.size.width; }
-        NSShadow *glow = [NSShadow new]; glow.shadowColor = [NSColor colorWithWhite:0 alpha:0.9]; glow.shadowOffset = NSZeroSize; glow.shadowBlurRadius = 14;
-        [NSGraphicsContext saveGraphicsState]; [glow set];
-        [self.logo drawInRect:NSMakeRect(NSMidX(lr) - w / 2, lr.origin.y + (lr.size.height - h) / 2, w, h) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
-        [NSGraphicsContext restoreGraphicsState];
-    }
-    else draw_text(@DS2_TITLE.uppercaseString, din(54), NSColor.whiteColor, NSMakeRect(lr.origin.x - 20, 70, lr.size.width + 40, 64), NSTextAlignmentCenter, sh, 6);
-    draw_text(@"NATIVE EDITION FOR macOS", din(16), accent(), NSMakeRect(lr.origin.x - 20, NSMaxY(lr) + 8, lr.size.width + 40, 22), NSTextAlignmentCenter, sh, 4);
-    NSGradient *fade = [[NSGradient alloc] initWithStartingColor:[NSColor colorWithWhite:0 alpha:0] endingColor:[NSColor colorWithWhite:0 alpha:0.85]];
-    [fade drawInRect:NSMakeRect(0, BANNER_H - 36, br.size.width, 36) angle:90];
-    [accent_dim() setFill]; NSRectFill(NSMakeRect(0, BANNER_H, br.size.width, 1.5));
+    NSGradient *foot = [[NSGradient alloc] initWithColorsAndLocations:rgb(0, 0, 0, 0), 0.62, rgb(0.05, 0.01, 0.01, 0.94), 1.0, nil];
+    [foot drawInRect:in angle:90];
+    [NSGraphicsContext restoreGraphicsState];
 }
+- (void)setNeedsArt { [self.cache removeAllObjects]; self.artGen++; self.needsDisplay = YES; }
+/* what the still part of the window depends on: when it changes, the still part is drawn again */
+- (NSString *)signature
+{
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%ld|%ld|%ld|%ld|%d|%@|%ld|%.0f", (long)self.open, (long)self.focus, (long)self.hover, (long)self.pressed,
+                          self.keyed, self.note ?: @"", (long)self.artGen, self.scale];
+    for (DSRow *r in self.top) [s appendFormat:@"|%ld", (long)r.index];
+    for (DSSection *sec in self.sections) { [s appendFormat:@"|%@", sec.summary ? sec.summary() : @""]; for (DSRow *r in sec.rows) [s appendFormat:@",%ld%@", (long)r.index, r.choices[r.index][@"label"]]; }
+    return s;
+}
+static int frames_drawn;   /* (DS_LAUNCHER_TIMING: frames a second, in the window) */
 - (void)drawRect:(NSRect)dirty
 {
-    NSRect b = self.bounds;
-    NSShadow *sh = [NSShadow new]; sh.shadowColor = [NSColor colorWithWhite:0 alpha:0.9]; sh.shadowOffset = NSMakeSize(0, -1); sh.shadowBlurRadius = 3;
-    [[NSColor colorWithWhite:0.04 alpha:1] setFill]; NSRectFill(b);
-    if (self.backdrop) draw_cover(self.backdrop, b, 0.55);              /* the game's texture, darker below the banner */
-    NSGradient *vig = [[NSGradient alloc] initWithColorsAndLocations:[NSColor colorWithWhite:0 alpha:0.25], 0.0, [NSColor colorWithWhite:0 alpha:0.75], 1.0, nil];
-    [vig drawInRect:b relativeCenterPosition:NSMakePoint(0, -0.1)];
-    [self drawBanner:NSMakeRect(0, 0, b.size.width, BANNER_H) shadow:sh];
-    /* the top level: the Controls row, then a button for each group with a summary under it */
-    NSInteger fly = self.open, foc = self.focus, hov = self.hover; self.open = -1;
-    if (fly >= 0) self.focus = self.hover = HIT_NONE;           /* under the panel: nothing lit */
-    [self drawPanel:NSMakeRect(54, TOP_Y, b.size.width - 108, 74 * self.top.count + 14)];
-    [self drawRows:sh];
+    NSRect b = self.bounds; CGFloat W = b.size.width, H = b.size.height; double T = self.t; frames_drawn++;
+    if (!self.cache) self.cache = [NSMutableDictionary dictionary];
+    if (![self.cache[@"scale"] isEqual:@(self.scale)]) { [self.cache removeAllObjects]; self.cache[@"scale"] = @(self.scale); }   /* (another display) */
+    [rgb(0.03, 0.035, 0.025, 1) setFill]; NSRectFill(b);
+    /* the backdrop under the grade */
+    fill_interp = NSImageInterpolationMedium; [self backdrop]; fill_interp = NSImageInterpolationHigh;
+    [self.grade drawInRect:b fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationLow)}];
+    /* smoke rolling across, low and slow; a glow behind the portrait and the title */
+    NSImage *mist = [self sprite:@"mist" colors:@[rgb(0.26, 0.27, 0.22, 1), rgb(0.20, 0.21, 0.17, 0.45), rgb(0.16, 0.17, 0.14, 0)]];
+    for (int i = 0; i < 7; i++) {
+        double sp = 0.5 + hash01(i * 3.1), y = H * (0.35 + 0.55 * hash01(i * 7.7)), r = 150 + 170 * hash01(i * 1.3);
+        double x = fmod(hash01(i * 5.9) * (W + 2 * r) + T * 8 * sp, W + 2 * r) - r;
+        draw_sprite(mist, NSMakePoint(x, y + 12 * sin(T * 0.2 + i)), r, r * 0.6, 0.13 + 0.05 * sin(T * 0.3 + i));
+    }
+    NSImage *fire = [self sprite:@"fire" colors:@[[gold() colorWithAlphaComponent:0.55], blood(0.5), rgb(0, 0, 0, 0)]];
+    NSRect pr = self.portraitRect; double flick = 0.5 + 0.3 * sin(T * 2.1) + 0.2 * sin(T * 5.3 + 1.3);
+    draw_sprite(fire, NSMakePoint(NSMidX(pr), NSMaxY(pr) - 20), 380, 380, 0.22 + 0.10 * flick);
+    draw_sprite(fire, NSMakePoint(NSMidX(self.titleBox), NSMidY(self.titleBox) + 6), 330, 110, 0.20 + 0.08 * sin(T * 1.3));
+    /* far guns flashing on the horizon, a tracer now and then, and dust drifting across */
+    NSImage *halo = [self sprite:@"halo" colors:@[rgb(1.0, 0.72, 0.36, 1), rgb(0.95, 0.35, 0.08, 0.4), rgb(0, 0, 0, 0)]];
+    NSImage *glint = [self sprite:@"glint" colors:@[rgb(1.0, 0.92, 0.65, 1), rgb(0.95, 0.75, 0.35, 0.28), rgb(0, 0, 0, 0)]];
+    for (int i = 0; i < 3; i++) {
+        double period = 4.5 + 1.7 * i, ph = fmod(T + i * 1.9, period), k = floor((T + i * 1.9) / period);
+        if (ph > 0.8) continue;
+        double a = ph < 0.06 ? ph / 0.06 : pow(1 - (ph - 0.06) / 0.74, 2);
+        draw_sprite(halo, NSMakePoint(W * (0.08 + 0.84 * hash01(k * 3.7 + i)), H * (0.52 + 0.12 * hash01(k * 1.9 + i))), 110 + 50 * hash01(k + i), 70, 0.32 * a);
+    }
+    for (int i = 0; i < 2; i++) {                                      /* tracers: a streak crossing the sky */
+        double period = 3.1 + 1.3 * i, ph = fmod(T + i * 1.4, period) / 0.55, k = floor((T + i * 1.4) / period); if (ph > 1) continue;
+        double y0 = H * (0.18 + 0.35 * hash01(k * 5.1 + i)), dir = hash01(k * 2.3 + i) > 0.5 ? 1 : -1, x0 = dir > 0 ? -40 : W + 40;
+        double x = x0 + dir * ph * (W + 80), y = y0 - ph * 60 * hash01(k + 7);
+        NSBezierPath *p = [NSBezierPath bezierPath]; [p moveToPoint:NSMakePoint(x, y)]; [p lineToPoint:NSMakePoint(x - dir * 46, y + 8 * hash01(k + 7))];
+        p.lineWidth = 1.6; p.lineCapStyle = NSLineCapStyleRound; [rgb(1.0, 0.85, 0.55, 0.65 * (1 - ph * 0.5)) setStroke]; [p stroke];
+    }
+    for (int i = 0; i < 90; i++) {
+        double sx = hash01(i * 1.618), sy = hash01(i * 2.414 + 7), sp = 0.35 + hash01(i * 0.577 + 3);
+        double x = fmod(sx * (W + 60) - T * 22 * sp, W + 60); if (x < 0) x += W + 60; x -= 30;
+        double y = fmod(sy * (H + 20) + T * 5 * sp + 6 * sin(T * 0.8 * sp + i), H + 20) - 10;
+        double a = 0.10 + 0.20 * fabs(sin(T * 0.6 * sp + i)); CGFloat r = (CGFloat)(0.5 + 0.9 * sp);
+        [rgb(0.84, 0.86, 0.76, a) setFill]; NSRectFillUsingOperation(NSMakeRect(x - r, y - r * 0.7, r * 2.2, r * 1.4), NSCompositingOperationSourceOver);
+    }
+    (void)glint;
+    /* the portrait (its frame is in the still part); the title, its glow breathing */
+    [self drawPortrait:NSInsetRect(pr, 13, 13)];
+    {   /* the sight's scan: a bright bar sweeping down, the lines of a night-vision screen */
+        NSRect in = NSInsetRect(pr, 13, 13); double ph = fmod(T * 0.22, 1.0); CGFloat y = in.origin.y + ph * in.size.height;
+        [NSGraphicsContext saveGraphicsState]; NSRectClip(in);
+        NSGradient *bar = [[NSGradient alloc] initWithColors:@[[gold() colorWithAlphaComponent:0], [gold() colorWithAlphaComponent:0.16], [gold() colorWithAlphaComponent:0]]];
+        [bar drawInRect:NSMakeRect(in.origin.x, y - 30, in.size.width, 60) angle:90];
+        [NSGraphicsContext restoreGraphicsState];
+    }
+    NSRect tout = NSInsetRect(self.titleBox, -40, -40);
+    [self.title drawInRect:tout fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    /* the still part: plates, cards, tiles, buttons, words, an open group's panel (drawn again only when what it shows changes) */
+    NSString *sig = self.signature;
+    if (!self.cache[@"ui"] || ![self.cache[@"uiSig"] isEqual:sig]) { self.cache[@"ui"] = offscreen(b.size, self.scale, ^{ [self drawStill]; }); self.cache[@"uiSig"] = sig; }
+    [(NSImage *)self.cache[@"ui"] drawInRect:b fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    /* Play: its fire breathing behind the wooden bar */
+    {
+        NSRect p = self.playRect; BOOL lit = self.hover == HIT_PLAY || (self.keyed && self.open < 0 && self.focus == self.firstBottom + 3);
+        draw_sprite(fire, NSMakePoint(NSMidX(p), NSMidY(p)), p.size.width * 0.75, p.size.height * 1.1, lit ? 0.55 : 0.28 + 0.10 * sin(T * 2.0));
+        [self drawButton:p title:@"PLAY" code:HIT_PLAY primary:YES];
+    }
+}
+/* the still part of the window (into a picture: see drawRect) */
+- (void)drawStill
+{
+    NSRect b = self.bounds; CGFloat W = b.size.width, H = b.size.height;
+    NSShadow *sh = drop(2, 0.9);
+    BOOL top = self.open < 0; NSInteger foc = self.keyed && top ? self.focus : HIT_NONE, hov = top ? self.hover : HIT_NONE;
+    /* the portrait's frame: iron, riveted, a brass rule and the place on a plaque at its foot; its window left clear */
+    {
+        NSRect pr = self.portraitRect, in = NSInsetRect(pr, 13, 13);
+        [NSGraphicsContext saveGraphicsState];
+        NSShadow *s2 = [NSShadow new]; s2.shadowColor = rgb(0, 0, 0, 0.85); s2.shadowBlurRadius = 18; s2.shadowOffset = NSMakeSize(0, -6); [s2 set];
+        [rgb(0.07, 0.04, 0.03, 1) setFill]; NSRectFill(pr);
+        [NSGraphicsContext restoreGraphicsState];
+        NSGradient *bez = [[NSGradient alloc] initWithColorsAndLocations:rgb(0.20, 0.21, 0.17, 1), 0.0, rgb(0.11, 0.12, 0.09, 1), 0.5, rgb(0.06, 0.07, 0.05, 1), 1.0, nil];
+        [bez drawInRect:pr angle:-70];                                 /* gunmetal; range ticks down its sides */
+        [[gold() colorWithAlphaComponent:0.55] setStroke]; NSBezierPath *e = [NSBezierPath bezierPathWithRect:NSInsetRect(pr, 0.5, 0.5)]; e.lineWidth = 1; [e stroke];
+        [[gold() colorWithAlphaComponent:0.5] setFill];
+        for (CGFloat ty = pr.origin.y + 24; ty < NSMaxY(pr) - 20; ty += 12) { CGFloat len = fmod(ty - pr.origin.y, 48) < 12 ? 7 : 4;
+            NSRectFill(NSMakeRect(pr.origin.x + 3, ty, len, 1)); NSRectFill(NSMakeRect(NSMaxX(pr) - 3 - len, ty, len, 1)); }
+        NSRectFillUsingOperation(in, NSCompositingOperationClear);
+        [rgb(0, 0, 0, 0.10) setFill]; for (CGFloat ly = in.origin.y; ly < NSMaxY(in); ly += 3) NSRectFillUsingOperation(NSMakeRect(in.origin.x, ly, in.size.width, 1), NSCompositingOperationSourceOver);
+        [[gold() colorWithAlphaComponent:0.45] setStroke];             /* the sight's cross, faint, at the middle */
+        NSBezierPath *x = [NSBezierPath bezierPath]; x.lineWidth = 1;
+        [x moveToPoint:NSMakePoint(NSMidX(in) - 26, NSMidY(in) - 30)]; [x lineToPoint:NSMakePoint(NSMidX(in) - 8, NSMidY(in) - 30)];
+        [x moveToPoint:NSMakePoint(NSMidX(in) + 8, NSMidY(in) - 30)]; [x lineToPoint:NSMakePoint(NSMidX(in) + 26, NSMidY(in) - 30)];
+        [x moveToPoint:NSMakePoint(NSMidX(in), NSMidY(in) - 56)]; [x lineToPoint:NSMakePoint(NSMidX(in), NSMidY(in) - 38)]; [x stroke];
+        [rgb(0, 0, 0, 0.9) setStroke]; NSBezierPath *f1 = [NSBezierPath bezierPathWithRect:NSInsetRect(in, -1, -1)]; f1.lineWidth = 2; [f1 stroke];
+        [[gold() colorWithAlphaComponent:0.85] setStroke];
+        for (int k = 0; k < 4; k++) corner(NSMakePoint(k % 2 ? NSMaxX(in) - 6 : in.origin.x + 6, k / 2 ? NSMaxY(in) - 6 : in.origin.y + 6), k % 2 ? -1 : 1, k / 2 ? -1 : 1, 22, [gold() colorWithAlphaComponent:0.9]);
+        rule(in.origin.x + 24, NSMaxX(in) - 24, NSMaxY(in) - 42, 0.85);
+        ktext(self.place ?: @"", cp(14, YES), parchment(), 3, NSMakePoint(NSMidX(in), NSMaxY(in) - 34), NSTextAlignmentCenter);
+    }
+    /* under the title: the makers, the year, the tale */
+    rule(60, 540, 190, 0.75);
+    [NSGraphicsContext saveGraphicsState]; [sh set];
+    ktext(self.maker ?: @"", cp(13, YES), gold(), 3, NSMakePoint(300, 200), NSTextAlignmentCenter);
+    { NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new]; ps.alignment = NSTextAlignmentCenter; ps.lineSpacing = 3;
+      [(self.blurb ?: @"")
+          drawWithRect:NSMakeRect(66, 224, 468, 48) options:NSStringDrawingUsesLineFragmentOrigin
+          attributes:@{NSFontAttributeName: book(15.5, YES), NSForegroundColorAttributeName: rgb(0.90, 0.85, 0.77, 0.96), NSParagraphStyleAttributeName: ps}]; }
+    [NSGraphicsContext restoreGraphicsState];
+    /* the Game row: a card per choice (the game, the Test Lab) */
+    DSRow *mode = self.top.firstObject;
+    ktext(mode.title.uppercaseString, cp(12, YES), [gold() colorWithAlphaComponent:0.85], 4, NSMakePoint(48, 280), NSTextAlignmentLeft);
+    for (NSInteger k = 0; k < (NSInteger)mode.choices.count; k++) {
+        NSRect r = [self cardRect:k]; BOOL sel = k == mode.index, hv = hov == HIT_CARD + k, fc = foc == 0 && sel; NSDictionary *ch = mode.choices[k];
+        if (sel) {
+            [NSGraphicsContext saveGraphicsState]; NSShadow *gl = [NSShadow new]; gl.shadowColor = ember(0.6); gl.shadowBlurRadius = 16; [gl set];
+            [rgb(0.06, 0.02, 0.02, 1) setFill]; NSRectFill(r); [NSGraphicsContext restoreGraphicsState];
+        }
+        [self plate:r lit:sel ? 0.5 : hv ? 0.4 : 0 edge:fc ? parchment() : sel ? gold() : hv ? [gold() colorWithAlphaComponent:0.75] : nil];
+        NSRect ir = NSMakeRect(r.origin.x + 7, r.origin.y + 7, r.size.width - 14, 70);
+        [NSGraphicsContext saveGraphicsState]; NSRectClip(ir);
+        [rgb(0.02, 0.01, 0.01, 1) setFill]; NSRectFill(ir);
+        NSImage *art = k < (NSInteger)self.cards.count ? self.cards[k] : nil;
+        if ([art isKindOfClass:NSImage.class]) draw_fill_z(art, ir, 1, 1.0, 0.5, 0.45);
+        [[[NSGradient alloc] initWithColors:@[rgb(0, 0, 0, 0), rgb(0, 0, 0, 0.45)]] drawInRect:ir angle:90];
+        if (!sel) { [rgb(0, 0, 0, hv ? 0.18 : 0.40) setFill]; NSRectFillUsingOperation(ir, NSCompositingOperationSourceOver); }
+        [NSGraphicsContext restoreGraphicsState];
+        [[gold() colorWithAlphaComponent:sel ? 0.7 : 0.3] setStroke]; NSBezierPath *fr = [NSBezierPath bezierPathWithRect:NSInsetRect(ir, -0.5, -0.5)]; fr.lineWidth = 1; [fr stroke];
+        draw_text([ch[@"label"] uppercaseString], cp(14, YES), sel ? parchment() : rgb(0.82, 0.76, 0.66, 1), NSMakeRect(r.origin.x + 6, r.origin.y + 82, r.size.width - 12, 18), NSTextAlignmentCenter, sh);
+        draw_text(ch[@"note"] ?: @"", book(10.5, YES), sel ? rgb(0.86, 0.80, 0.70, 1) : dim(), NSMakeRect(r.origin.x + 14, r.origin.y + 101, r.size.width - 28, 16), NSTextAlignmentCenter, nil);
+    }
+    /* the settings: a tile per group, its first choice large, the rest under it */
+    ktext(@"SETTINGS", cp(12, YES), [gold() colorWithAlphaComponent:0.85], 4, NSMakePoint(48, 442), NSTextAlignmentLeft);
     for (NSInteger i = 0; i < (NSInteger)self.sections.count; i++) {
-        DSSection *s = self.sections[i]; NSRect r = [self sectionRect:i]; NSInteger code = HIT_SECTION + i;
-        if (fly < 0 && self.focus == (NSInteger)self.top.count + i) { [[accent() colorWithAlphaComponent:0.22] setFill]; fill_over(NSInsetRect(r, -8, -7)); }
-        [self drawButton:r title:s.title.uppercaseString code:code primary:NO];
-        NSString *sum = s.summary ? s.summary() : nil;
-        if (!sum) { NSMutableArray *l = [NSMutableArray array]; for (DSRow *row in s.rows) [l addObject:row.choices[row.index][@"label"]]; sum = [l componentsJoinedByString:@" · "]; }
-        draw_text(sum, body(12.5, NO), dim(), NSMakeRect(r.origin.x - 10, NSMaxY(r) + 8, r.size.width + 20, 32), NSTextAlignmentCenter, sh, 0);
+        DSSection *s = self.sections[i]; NSRect r = [self sectionRect:i]; BOOL hv = hov == HIT_SECTION + i, fc = foc == self.firstTile + i;
+        NSString *big, *small;
+        if (s.summary) { NSString *sum = s.summary(); NSRange d = [sum rangeOfString:@" · "];
+                         big = d.location == NSNotFound ? sum : [sum substringToIndex:d.location]; small = d.location == NSNotFound ? @"" : [sum substringFromIndex:NSMaxRange(d)]; }
+        else { NSMutableArray *l = [NSMutableArray array]; for (DSRow *row in s.rows) [l addObject:row.choices[row.index][@"label"]];
+               big = l.firstObject ?: @""; small = l.count > 1 ? [[l subarrayWithRange:NSMakeRange(1, l.count - 1)] componentsJoinedByString:@" · "] : (s.rows.firstObject.choices[s.rows.firstObject.index][@"note"] ?: @""); }
+        [self plate:r lit:hv || fc ? 1 : 0 edge:fc ? parchment() : hv ? gold() : nil];
+        ktext(s.title.uppercaseString, cp(12, YES), gold(), 2.5, NSMakePoint(r.origin.x + 15, r.origin.y + 12), NSTextAlignmentLeft);
+        draw_text(big, cp(17, YES), parchment(), NSMakeRect(r.origin.x + 15, r.origin.y + 31, r.size.width - 26, 22), NSTextAlignmentLeft, sh);
+        NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new]; ps.lineBreakMode = NSLineBreakByTruncatingTail;
+        [small drawWithRect:NSMakeRect(r.origin.x + 15, r.origin.y + 55, r.size.width - 24, 26) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+                 attributes:@{NSFontAttributeName: book(10.5, NO), NSForegroundColorAttributeName: dim(), NSParagraphStyleAttributeName: ps}];
     }
-    if (self.note.length) draw_text(self.note, body(12.5, NO), dim(), NSMakeRect(54, [self sectionRect:(NSInteger)self.sections.count - 1].origin.y + 98, b.size.width - 108, 34), NSTextAlignmentCenter, sh, 0);
-    self.open = fly; self.focus = foc; self.hover = hov;
-    /* an open group: a panel over the window */
-    if (self.open >= 0) {
-        [[NSColor colorWithWhite:0 alpha:0.6] setFill]; fill_over(b);
+    /* Saves and Game Files; Quit (Play is drawn live) */
+    rule(48, W - 48, 558, 0.35);
+    NSArray *small = @[@"SAVES", @"GAME FILES"]; NSArray *codes = @[@(HIT_SAVES), @(HIT_FILES)];
+    for (NSInteger k = 0; k < 2; k++) {
+        NSRect r = k ? self.filesRect : self.savesRect; NSInteger code = [codes[k] integerValue]; BOOL hv = hov == code, fc = foc == self.firstBottom + k;
+        [self plate:r lit:hv || fc ? 0.6 : 0 edge:fc ? parchment() : hv ? gold() : nil];
+        ktext(small[k], cp(13, YES), hv || fc ? parchment() : rgb(0.84, 0.78, 0.66, 1), 2, NSMakePoint(NSMidX(r), r.origin.y + 12), NSTextAlignmentCenter);
+    }
+    /* an open group: a panel over the window, framed in iron */
+    if (!top) {
+        [rgb(0.02, 0.0, 0.0, 0.62) setFill]; NSRectFillUsingOperation(NSMakeRect(0, 0, W, 556), NSCompositingOperationSourceOver);
         NSRect f = self.flyRect;
-        [[NSColor colorWithWhite:0.05 alpha:0.96] setFill]; fill_over(f);
-        [accent_dim() setStroke]; NSBezierPath *fp = [NSBezierPath bezierPathWithRect:NSInsetRect(f, 0.5, 0.5)]; fp.lineWidth = 1; [fp stroke];
-        brackets(NSInsetRect(f, -5, -5), 22, 3, accent());
-        draw_text(self.sections[self.open].title.uppercaseString, din(30), accent(), NSMakeRect(f.origin.x, f.origin.y + 20, f.size.width, 36), NSTextAlignmentCenter, sh, 5);
-        [[accent_dim() colorWithAlphaComponent:0.6] setFill]; fill_over(NSMakeRect(f.origin.x + 30, f.origin.y + 60, f.size.width - 60, 1));
-        [self drawRows:sh];
+        [NSGraphicsContext saveGraphicsState]; NSShadow *s2 = [NSShadow new]; s2.shadowColor = rgb(0, 0, 0, 0.9); s2.shadowBlurRadius = 24; [s2 set];
+        [rgb(0.10, 0.025, 0.015, 0.97) setFill]; NSRectFill(NSInsetRect(f, 6, 6)); [NSGraphicsContext restoreGraphicsState];
+        if (self.stone) { [NSGraphicsContext saveGraphicsState]; NSRectClip(NSInsetRect(f, 6, 6)); draw_fill_z(self.stone, NSInsetRect(f, 6, 6), 0.35, 1, 0.5, 0.5); [NSGraphicsContext restoreGraphicsState]; }
+        [[NSColor colorWithWhite:0 alpha:0.35] setFill]; NSRectFillUsingOperation(NSInsetRect(f, 6, 6), NSCompositingOperationSourceOver);
+        [self drawIronFrame:f];
+        for (int k = 0; k < 4; k++) corner(NSMakePoint(k % 2 ? NSMaxX(f) - 14 : f.origin.x + 14, k / 2 ? NSMaxY(f) - 14 : f.origin.y + 14), k % 2 ? -1 : 1, k / 2 ? -1 : 1, 26, [gold() colorWithAlphaComponent:0.85]);
+        ktext(self.sections[self.open].title.uppercaseString, cp(26, YES), gold(), 5, NSMakePoint(NSMidX(f), f.origin.y + 26), NSTextAlignmentCenter);
+        rule(f.origin.x + 60, NSMaxX(f) - 60, f.origin.y + 66, 0.7);
+        for (NSInteger k = 0; k < (NSInteger)self.rows.count; k++) {
+            DSRow *row = self.rows[k]; NSRect r = [self rowRect:k]; NSDictionary *ch = row.choices[row.index];
+            if (k == self.focus) { [ember(0.14) setFill]; NSRectFillUsingOperation(NSInsetRect(r, -12, -3), NSCompositingOperationSourceOver);
+                                   [[gold() colorWithAlphaComponent:self.keyed ? 0.7 : 0.25] setStroke]; NSBezierPath *fb = [NSBezierPath bezierPathWithRect:NSInsetRect(r, -11.5, -2.5)]; fb.lineWidth = 1; [fb stroke]; }
+            draw_text(row.title.uppercaseString, cp(18, YES), gold(), NSMakeRect(r.origin.x, r.origin.y + 8, 300, 26), NSTextAlignmentLeft, sh);
+            [self drawArrow:[self arrow:k right:NO] right:NO lit:self.hover == 10 * k];
+            [self drawArrow:[self arrow:k right:YES] right:YES lit:self.hover == 10 * k + 2];
+            draw_text(ch[@"label"], cp(18, NO), self.hover == 10 * k + 1 ? NSColor.whiteColor : parchment(), [self valueRect:k], NSTextAlignmentCenter, sh);
+            draw_text(ch[@"note"] ?: @"", book(12, YES), dim(), NSMakeRect(NSMaxX(r) - 360, r.origin.y + 38, 360, 18), NSTextAlignmentCenter, nil);
+            if (k + 1 < (NSInteger)self.rows.count) { [rgb(0.55, 0.38, 0.2, 0.35) setFill]; NSRectFillUsingOperation(NSMakeRect(r.origin.x, NSMaxY(r) + 3, r.size.width, 1), NSCompositingOperationSourceOver); }
+        }
     }
-    [self drawButton:self.quitRect title:self.open >= 0 ? @"BACK" : @"QUIT" code:self.open >= 0 ? HIT_BACK : HIT_QUIT primary:NO];
-    [self drawButton:self.playRect title:@"PLAY" code:HIT_PLAY primary:YES];
+    [self drawButton:self.quitRect title:top ? @"QUIT" : @"BACK" code:top ? HIT_QUIT : HIT_BACK primary:NO];
+    NSString *hint = !top ? @"Left and right change a row  ·  up and down move  ·  Esc goes back"
+                   : @"Click a card or a tile  ·  arrows move  ·  Return chooses  ·  P plays  ·  Esc quits";
+    draw_text(hint, book(12.5, NO), dim(), NSMakeRect(48, H - 30, W - 96 - 250, 18), NSTextAlignmentLeft, nil);
+    if (self.note.length && top) {                                     /* the game's own: F12, the renderer, joining by address */
+        NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new]; ps.lineBreakMode = NSLineBreakByWordWrapping;
+        [self.note drawWithRect:NSMakeRect(48 + 306, 572, W - 96 - 306 - 450, 46) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+                     attributes:@{NSFontAttributeName: book(10.5, NO), NSForegroundColorAttributeName: dim(), NSParagraphStyleAttributeName: ps}];
+    }
+    ktext(@"NATIVE FOR APPLE SILICON  ·  METAL", cp(10, NO), [dim() colorWithAlphaComponent:0.85], 3, NSMakePoint(W - 48, H - 27), NSTextAlignmentRight);
 }
 @end
-
 // ---------------------------------------------------------------- choices, settings file, the window
 static NSArray<NSDictionary *> *shape_choices(void)
 {
@@ -337,8 +722,10 @@ static void apply(NSString *shape, NSString *fps, NSString *nova, NSString *rout
 /* the art: <data>/art, else the copy in the app (Resources/art) */
 static NSImage *art(NSString *data, NSString *name)
 {
-    NSMutableArray *dirs = [NSMutableArray arrayWithObject:[data stringByAppendingPathComponent:@"art"]];
+    NSMutableArray *dirs = [NSMutableArray arrayWithObject:getenv("DS_LAUNCHER_ART") ? @(getenv("DS_LAUNCHER_ART")) : [data stringByAppendingPathComponent:@"art"]];
+    if (getenv("DS_LAUNCHER_ART")) goto look;
     if (NSBundle.mainBundle.resourcePath) [dirs addObject:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"art"]];
+look:
     for (NSString *d in dirs) for (NSString *ext in @[@"png", @"jpg"]) {
         NSImage *i = [[NSImage alloc] initWithContentsOfFile:[[d stringByAppendingPathComponent:name] stringByAppendingPathExtension:ext]];
         if (i.size.width > 16) return i;
@@ -656,7 +1043,7 @@ static BOOL update_run(NSWindow *parent, NSString *updater, NSString *branch, NS
  * to an image instead (development; DS_LAUNCHER_OPEN=<group> renders that group's panel open). */
 int ds_launcher_run(const char *game_dir, const char *data_dir)
 {
-    NSString *game = @(game_dir), *data = @(data_dir), *plistPath = [data stringByAppendingPathComponent:@"launcher.plist"];
+    NSString *game = @(game_dir), *data = getenv("DS_LAUNCHER_HOME") ? @(getenv("DS_LAUNCHER_HOME")) : @(data_dir), *plistPath = [data stringByAppendingPathComponent:@"launcher.plist"];
     NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:plistPath] ?: @{};
     DSRow *shape = [DSRow new], *fps = [DSRow new], *nova = [DSRow new], *router = [DSRow new], *controls = [DSRow new];
     shape.title = @"Screen Shape"; shape.choices = shape_choices(); shape.index = index_of(shape.choices, saved[@"screenShape"], 0);
@@ -704,8 +1091,17 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     guide.title = @"Key Guide"; guide.summary = ^NSString * { return [val(controls) isEqualToString:@"modern"] ? @"Modern: WASD · Space · C · Z · R · G · Tab · M"
                                                                     : [val(controls) isEqualToString:@"custom"] ? @"Your own keys, set in the game" : @"Classic: arrows · Ctrl · S · Delete · End · Page Down"; };
     updSec.title = @"Updates"; updSec.summary = ^NSString * { NSDictionary *c = upd.choices[upd.index]; return [c[@"note"] length] ? [NSString stringWithFormat:@"%@ · %@", c[@"label"], c[@"note"]] : c[@"label"]; };
-    DSLaunchView *v = [[DSLaunchView alloc] initWithFrame:NSMakeRect(0, 0, 780, 760)];
+    DSLaunchView *v = [[DSLaunchView alloc] initWithFrame:NSMakeRect(0, 0, 980, 660)];
     v.top = @[controls]; v.sections = @[display, multi, guide, updSec]; v.open = -1; v.hover = v.pressed = HIT_NONE;
+#ifdef DF2_EDITION
+    v.maker = @"NOVALOGIC  ·  1999"; v.place = @"OPERATION: THE ART OF WAR";
+    v.blurb = @"Delta Force goes back in: forty missions on four continents, in snow, rain and fog, with the whole squad on the radio.";
+#else
+    v.maker = @"NOVALOGIC  ·  1998"; v.place = @"1ST SFOD-D  ·  DELTA";
+    v.blurb = @"America's elite counter-terrorist unit goes in by night: over forty missions across five continents of rolling Voxel Space terrain.";
+#endif
+    v.onSaves = ^{ [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:[data stringByAppendingPathComponent:@"game"]]]; };   /* the soldiers' files */
+    v.onFiles = ^{ [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:game]]; };
     v.note = @"F12 releases or captures the mouse. Renderer (Colors: Hardware, 16 Million, 256) and resolution: in the game's own Settings. Join by address under Internet.";
     __weak DSLaunchView *wv = v; __weak DSRow *wu = upd, *wc = controls;
     guide.activate = ^{
@@ -746,19 +1142,48 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         }
         check();
     };
-    v.backdrop = art(data, @"backdrop") ?: art(data, @"menu");
-    #ifdef DF2_EDITION
+#ifdef DF2_EDITION
     CGFloat tagline = 0.2;                                  /* Delta Force 2's logo without its "THE ART OF WAR" line */
 #else
     CGFloat tagline = 0;
 #endif
     NSImage *logo = art(data, @"logo"); v.logo = logo ? trimmed(logo, tagline) : nil;
-    v.shot = art(data, @"shot");
-    if (shot) {   /* development: the window as an image */
+    {   /* the slides: Steam's key art and screenshots among the game's own screens and intro; the portrait; the cards */
+        NSImage *hero = art(data, @"backdrop"), *menu = art(data, @"menu");
+        NSMutableArray<NSImage *> *sc = [NSMutableArray array], *shots = [NSMutableArray array];
+        for (int k = 1; k <= 16; k++) { NSImage *i = ready(art(data, [NSString stringWithFormat:@"scene-%d", k]), 1600); if (i) [sc addObject:i]; }
+        for (int k = 1; k <= 6; k++) { NSImage *i = ready(art(data, [NSString stringWithFormat:@"store-shot-%d", k]), 1600); if (i) [shots addObject:i]; }
+        if (!shots.count && art(data, @"shot")) [shots addObject:ready(art(data, @"shot"), 1600)];
+        for (NSUInteger k = 0; k < shots.count; k++) [sc insertObject:shots[k] atIndex:MIN(sc.count, 1 + 2 * k)];
+        if (!sc.count && (menu || hero)) [sc addObject:ready(menu ?: hero, 2400)];   /* (Steam's background is a plain texture: only without the rest) */
+        v.scenes = sc; v.stone = menu;
+        NSImage *cap = art(data, @"store-portrait"), *fr = art(data, @"portrait");
+#ifdef DF2_EDITION
+        CGFloat px = 0.42;                                              /* the squad, a little left of centre */
+#else
+        CGFloat px = 0.12;                                              /* the sniper, left of the screen's lettering */
+#endif
+        if (fr) { v.portrait = ready(fr, 1280); v.portraitFx = px; v.portraitFy = 0.6; v.portraitZ = 1.0; }   /* the game's own: the sniper; Delta Force 2's squad in the woods */
+        else if (cap) { v.portrait = ready(cap, 900); v.portraitFx = 0.5; v.portraitFy = 0.25; v.portraitZ = 1.12; }   /* Steam's capsule (the logo) */
+        NSMutableArray *cards = [NSMutableArray array];
+        for (NSUInteger k = 0; k < controls.choices.count; k++) [cards addObject:sc.count ? sc[(k * 2 + 1) % sc.count] : (id)NSNull.null];
+        v.cards = cards;
+    }
+    if (shot) {   /* development: the window as an image, at twice its size (a Retina display's pixels) */
         const char *open = getenv("DS_LAUNCHER_OPEN");
-        if (open) for (NSInteger i = 0; i < (NSInteger)v.sections.count; i++) if ([v.sections[i].title caseInsensitiveCompare:@(open)] == NSOrderedSame) v.open = i;
+        if (open) for (NSInteger i = 0; i < (NSInteger)v.sections.count; i++) if ([v.sections[i].title caseInsensitiveCompare:@(open)] == NSOrderedSame) { v.open = i; v.focus = 0; }
         if (getenv("DS_LAUNCHER_PICK")) controls.index = index_of(controls.choices, @(getenv("DS_LAUNCHER_PICK")), controls.index);
-        NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds]; [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+        if (getenv("DS_LAUNCHER_FOCUS")) { v.focus = atoi(getenv("DS_LAUNCHER_FOCUS")); v.keyed = YES; }
+        v.t = getenv("DS_LAUNCHER_TIME") ? atof(getenv("DS_LAUNCHER_TIME")) : 4.0;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)v.bounds.size.width * 2 pixelsHigh:(NSInteger)v.bounds.size.height * 2
+                                                                    bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+        rep.size = v.bounds.size;
+        [v displayRectIgnoringOpacity:v.bounds inContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
+        if (getenv("DS_LAUNCHER_TIMING")) {
+            double t0 = CACurrentMediaTime();
+            for (int k = 0; k < 60; k++) { v.t += 1.0 / 60; [v displayRectIgnoringOpacity:v.bounds inContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]]; }
+            fprintf(stderr, "frame: %.1f ms\n", (CACurrentMediaTime() - t0) * 1000 / 60);
+        }
         [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(shot) atomically:YES];
         if (getenv("DS_LAUNCHER_APPLY")) {          /* development: the Controls choice written as Play would */
             NSString *c = val(controls); if (![c isEqualToString:@"custom"]) controls_apply(game, data, [c isEqualToString:@"modern"], ![c isEqualToString:keys]);
@@ -778,7 +1203,32 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; [NSApp stopModal]; }];
     [NSApp activateIgnoringOtherApps:YES];
     [w makeKeyAndOrderFront:nil];
+    /* the animation, 60 times a second (in the modal loop's mode too); a controller: the d-pad or the left stick moves
+     * (held: repeats), A chooses, B goes back, Start plays */
+    double t0 = CACurrentMediaTime(); __block int held = 0; __block double next = 0; __block uint32_t was = 0;
+    [GCController startWirelessControllerDiscoveryWithCompletionHandler:nil];
+    NSTimer *anim = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *tm) {
+        DSLaunchView *sv = wv; if (!sv) return;
+        double t = sv.t = CACurrentMediaTime() - t0;
+        GCExtendedGamepad *g = (GCController.current ?: GCController.controllers.firstObject).extendedGamepad;
+        if (g && NSApp.active && sv.window.isKeyWindow) {
+            float x = g.leftThumbstick.xAxis.value, y = g.leftThumbstick.yAxis.value;
+            int dir = g.dpad.left.pressed || x < -0.6f ? NAV_LEFT : g.dpad.right.pressed || x > 0.6f ? NAV_RIGHT
+                    : g.dpad.up.pressed || y > 0.6f ? NAV_UP : g.dpad.down.pressed || y < -0.6f ? NAV_DOWN : 0;
+            if (dir != held) { held = dir; next = t + 0.38; if (dir) [sv nav:dir]; }
+            else if (dir && t >= next) { next = t + 0.14; [sv nav:dir]; }
+            uint32_t now = (g.buttonA.pressed ? 1u : 0) | (g.buttonB.pressed ? 2u : 0) | (g.buttonMenu.pressed ? 4u : 0), down = now & ~was; was = now;
+            if (down & 1) [sv nav:NAV_OK]; else if (down & 2) [sv nav:NAV_BACK]; else if (down & 4) [sv nav:NAV_PLAY];
+        } else { held = 0; was = 0; }
+        sv.needsDisplay = YES;
+        static double lastT; if (getenv("DS_LAUNCHER_TIMING") && t - lastT >= 1) {   /* development: frames a second, then quits after 6 */
+            fprintf(stderr, "fps: %.0f\n", frames_drawn / (t - lastT)); frames_drawn = 0; lastT = t; if (t > 6) [NSApp stopModal]; }
+    }];
+    [[NSRunLoop currentRunLoop] addTimer:anim forMode:NSRunLoopCommonModes];
+    if (getenv("DS_LAUNCHER_PLAY"))   /* development: Play pressed once the window is up */
+        [[NSRunLoop currentRunLoop] addTimer:[NSTimer timerWithTimeInterval:1.5 repeats:NO block:^(NSTimer *tm) { if (wv.onPlay) wv.onPlay(); }] forMode:NSRunLoopCommonModes];
     [NSApp runModalForWindow:w];
+    [anim invalidate];
     [w orderOut:nil];
     if (!result) return 0;
     NSString *cv = val(controls);
