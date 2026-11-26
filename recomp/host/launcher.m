@@ -126,7 +126,7 @@ enum { NBOTTOM = 4 };
 - (NSInteger)items { return self.open >= 0 ? (NSInteger)self.rows.count : self.firstBottom + NBOTTOM; }   /* what the keyboard moves between */
 /* ---- layout (points; the view is 980 x 660) ---- */
 - (CGFloat)scale { return self.window ? self.window.backingScaleFactor : 2; }
-- (NSRect)titleBox { return NSMakeRect(48, 26, 504, 150); }
+- (NSRect)titleBox { return NSMakeRect(48, 8, 504, 176); }
 - (NSRect)portraitRect { return NSMakeRect(self.bounds.size.width - 48 - 300, 50, 300, 372); }
 - (NSRect)cardRect:(NSInteger)k { NSInteger n = MAX(1, (NSInteger)self.top.firstObject.choices.count); CGFloat gap = 14, w = (504 - (n - 1) * gap) / n; return NSMakeRect(48 + k * (w + gap), 300, w, 122); }
 - (NSRect)sectionRect:(NSInteger)i { NSInteger n = MAX(1, (NSInteger)self.sections.count); CGFloat gap = 12, w = (self.bounds.size.width - 96 - (n - 1) * gap) / n; return NSMakeRect(48 + i * (w + gap), 462, w, 84); }
@@ -1163,10 +1163,29 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
 #else
         CGFloat px = 0.12;                                              /* the sniper, left of the screen's lettering */
 #endif
-        if (fr) { v.portrait = ready(fr, 1280); v.portraitFx = px; v.portraitFy = 0.6; v.portraitZ = 1.0; }   /* the game's own: the sniper; Delta Force 2's squad in the woods */
-        else if (cap) { v.portrait = ready(cap, 900); v.portraitFx = 0.5; v.portraitFy = 0.25; v.portraitZ = 1.12; }   /* Steam's capsule (the logo) */
+        /* the portrait: the sharpest picture of the game there is. Delta Force 2: its intro's squad in silhouette in the
+         * misty woods (1280x960); Delta Force: Steam's capsule (600x900: the dagger on the red), sharper than its 640x480
+         * menu screens; the game's own screen only without them */
+        NSImage *intro = nil;
+#ifdef DF2_EDITION
+        intro = art(data, @"scene-3") ?: art(data, @"scene-4");
+        if (intro && intro.size.width < 1000) intro = nil;
+#endif
+        (void)px;
+        NSImage *field = nil;                                           /* the largest in-game screenshot (Steam's store) */
+        for (int k = 1; k <= 6; k++) { NSImage *i = art(data, [NSString stringWithFormat:@"store-shot-%d", k]);
+            if (i && i.representations.firstObject.pixelsWide >= 1200 && (!field || i.representations.firstObject.pixelsWide > field.representations.firstObject.pixelsWide)) field = i; }
+        if (intro) { v.portrait = ready(intro, 1600); v.portraitFx = 0.40; v.portraitFy = 0.5; v.portraitZ = 1.0; }
+        else if (field) { v.portrait = ready(field, 1920); v.portraitFx = 0.78; v.portraitFy = 0.52; v.portraitZ = 1.32; }   /* the rifle's scope over the valley, the HUD's bars cropped off */
+        else if (cap) { v.portrait = ready(cap, 900); v.portraitFx = 0.5; v.portraitFy = 0.30; v.portraitZ = 1.0; }
+        else if (fr) { v.portrait = ready(fr, 1280); v.portraitFx = px; v.portraitFy = 0.6; v.portraitZ = 1.0; }
+        /* the cards: in-game pictures (the store's screenshots, sharpest first), then the game's own screens */
+        NSArray<NSImage *> *sharp = [shots sortedArrayUsingComparator:^NSComparisonResult(NSImage *a, NSImage *b) {
+            CGFloat wa = a.representations.firstObject.pixelsWide, wb = b.representations.firstObject.pixelsWide;
+            return wa > wb ? NSOrderedAscending : wa < wb ? NSOrderedDescending : NSOrderedSame; }];
+        if (!sharp.count) sharp = sc;
         NSMutableArray *cards = [NSMutableArray array];
-        for (NSUInteger k = 0; k < controls.choices.count; k++) [cards addObject:sc.count ? sc[(k * 2 + 1) % sc.count] : (id)NSNull.null];
+        for (NSUInteger k = 0; k < controls.choices.count; k++) [cards addObject:sharp.count ? sharp[(k * 2) % sharp.count] : (id)NSNull.null];
         v.cards = cards;
     }
     if (shot) {   /* development: the window as an image, at twice its size (a Retina display's pixels) */
