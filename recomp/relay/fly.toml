@@ -1,0 +1,26 @@
+# The Delta Force relay on Fly.io (docs/DF-RELAY.md, "Running the relay"). Deploy from this folder:
+#   flyctl launch --copy-config --no-deploy      (once: creates the app; the name below must be free on Fly)
+#   flyctl deploy --ha=false                     (exactly one machine: rooms live in its memory)
+#   flyctl ips allocate-v4                       (once: a dedicated IPv4, billed monthly; Fly's UDP needs one, and
+#                                                 doesn't run over shared IPv4 or public IPv6)
+app = "your-relay-name"            # a name of your own: it becomes your-relay-name.fly.dev
+primary_region = "ord"            # the region nearest the players: flyctl platform regions
+
+[build]
+  dockerfile = "Dockerfile"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+# UDP: Fly rewrites the address only, never the port, so the inside and outside ports are the same; the relay binds
+# fly-global-services (dfrelay.py does when FLY_APP_NAME is set)
+[[services]]
+  internal_port = 3568
+  protocol = "udp"
+  auto_stop_machines = "off"      # never stopped or started by traffic: that would end every open room
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 3568

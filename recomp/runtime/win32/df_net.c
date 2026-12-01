@@ -41,8 +41,8 @@ static struct { uint32_t ip; uint16_t port; int sent, answered; double first; } 
 static P2pDht *p2p(void)
 {
     pthread_mutex_lock(&p2p_lock);
-    const char *off = getenv("DF_NO_P2P");
-    if (!dht && !(off && atoi(off))) { uint8_t key[20]; p2p_key(P2P_NAME, key); dht = p2p_dht_start(key, 0); }
+    const char *off = getenv("DF_NO_P2P"); int dfrelay_on(void);
+    if (!dht && !(off && atoi(off)) && !dfrelay_on()) { uint8_t key[20]; p2p_key(P2P_NAME, key); dht = p2p_dht_start(key, 0); }   /* (through the relay: no DHT) */
     P2pDht *d = dht; pthread_mutex_unlock(&p2p_lock);
     return d;
 }
@@ -57,7 +57,7 @@ static void hosting_ended(uint16_t port)
 static void host_public(uint16_t port)               /* hosting with NovaWorld: listed and reachable */
 {
     pthread_mutex_lock(&p2p_lock); hosting_port = port; pthread_mutex_unlock(&p2p_lock);
-    portmap_open(port, 0);
+    int dfrelay_on(void); if (!dfrelay_on()) portmap_open(port, 0);          /* (through the relay nothing is forwarded) */
     P2pDht *d = p2p(); if (d) p2p_dht_announce(d, port);
     fprintf(stderr, "df: NovaWorld: hosting on UDP %u, listed on the DHT%s\n", port, d ? "" : " (off: DF_NO_P2P)");
 }
