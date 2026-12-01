@@ -18,6 +18,7 @@
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
 #include "../runtime/edition.h"
+#include "crash_log.h"
 
 // ---------------------------------------------------------------- settings
 typedef struct { NSString *value, *label, *note; } Choice;
@@ -96,7 +97,7 @@ static NSImage *ready(NSImage *img, CGFloat maxw)
  * brackets. The Controls row is a card per scheme; each group of settings is a tile (Display, Multiplayer, Key Guide,
  * Updates) that opens as a panel over the window, with Back where Quit was. */
 @interface DSSection : NSObject
-@property NSString *title; @property NSArray<DSRow *> *rows;
+@property NSString *title; @property NSArray<DSRow *> *rows; @property NSString *caption;   /* (caption: a paragraph under the rows) */
 @property (copy) void (^activate)(void); @property (copy) NSString *(^summary)(void);
 @end
 @implementation DSSection @end
@@ -648,6 +649,10 @@ static int frames_drawn;   /* (DS_LAUNCHER_TIMING: frames a second, in the windo
             draw_text(ch[@"note"] ?: @"", book(12, YES), dim(), NSMakeRect(NSMaxX(r) - 360, r.origin.y + 38, 360, 18), NSTextAlignmentCenter, nil);
             if (k + 1 < (NSInteger)self.rows.count) { [rgb(0.55, 0.38, 0.2, 0.35) setFill]; NSRectFillUsingOperation(NSMakeRect(r.origin.x, NSMaxY(r) + 3, r.size.width, 1), NSCompositingOperationSourceOver); }
         }
+        NSString *cap = self.sections[self.open].caption;
+        if (cap.length && self.rows.count) { NSRect last = [self rowRect:(NSInteger)self.rows.count - 1];
+            [cap drawWithRect:NSMakeRect(last.origin.x, NSMaxY(last) + 22, last.size.width, 120) options:NSStringDrawingUsesLineFragmentOrigin
+                   attributes:@{NSFontAttributeName: book(14, NO), NSForegroundColorAttributeName: parchment()}]; }
     }
     [self drawButton:self.quitRect title:top ? @"QUIT" : @"BACK" code:top ? HIT_QUIT : HIT_BACK primary:NO];
     NSString *hint = !top ? @"Left and right change a row  ·  up and down move  ·  Esc goes back"
@@ -1091,8 +1096,11 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     guide.title = @"Key Guide"; guide.summary = ^NSString * { return [val(controls) isEqualToString:@"modern"] ? @"Modern: WASD · Space · C · Z · R · G · Tab · M"
                                                                     : [val(controls) isEqualToString:@"custom"] ? @"Your own keys, set in the game" : @"Classic: arrows · Ctrl · S · Delete · End · Page Down"; };
     updSec.title = @"Updates"; updSec.summary = ^NSString * { NSDictionary *c = upd.choices[upd.index]; return [c[@"note"] length] ? [NSString stringWithFormat:@"%@ · %@", c[@"label"], c[@"note"]] : c[@"label"]; };
+    DSRow *crashRow = [DSRow new]; crashRow.title = @"Crash Log"; crashRow.choices = crashlog_choices(); crashRow.index = crashlog_pref_on(saved) ? 0 : 1;
+    DSSection *crashSec = [DSSection new]; crashSec.title = @"Crash Log"; crashSec.rows = @[crashRow]; crashSec.caption = CRASHLOG_CAPTION;
+    crashSec.summary = ^NSString * { return crashRow.index ? @"Off · No log is kept" : @"On · Nothing personal; sent only if you choose"; };
     DSLaunchView *v = [[DSLaunchView alloc] initWithFrame:NSMakeRect(0, 0, 980, 660)];
-    v.top = @[controls]; v.sections = @[display, multi, guide, updSec]; v.open = -1; v.hover = v.pressed = HIT_NONE;
+    v.top = @[controls]; v.sections = @[display, multi, guide, updSec, crashSec]; v.open = -1; v.hover = v.pressed = HIT_NONE;
 #ifdef DF2_EDITION
     v.maker = @"NOVALOGIC  ·  1999"; v.place = @"OPERATION: THE ART OF WAR";
     v.blurb = @"Delta Force goes back in: forty missions on four continents, in snow, rain and fog, with the whole squad on the radio.";
@@ -1192,6 +1200,7 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         const char *open = getenv("DS_LAUNCHER_OPEN");
         if (open) for (NSInteger i = 0; i < (NSInteger)v.sections.count; i++) if ([v.sections[i].title caseInsensitiveCompare:@(open)] == NSOrderedSame) { v.open = i; v.focus = 0; }
         if (getenv("DS_LAUNCHER_PICK")) controls.index = index_of(controls.choices, @(getenv("DS_LAUNCHER_PICK")), controls.index);
+        if (getenv("DS_LAUNCHER_PAGE")) { v.open = atoi(getenv("DS_LAUNCHER_PAGE")); v.focus = 0; }   /* a group opened */
         if (getenv("DS_LAUNCHER_FOCUS")) { v.focus = atoi(getenv("DS_LAUNCHER_FOCUS")); v.keyed = YES; }
         v.t = getenv("DS_LAUNCHER_TIME") ? atof(getenv("DS_LAUNCHER_TIME")) : 4.0;
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)v.bounds.size.width * 2 pixelsHigh:(NSInteger)v.bounds.size.height * 2
@@ -1256,7 +1265,7 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         a.informativeText = [NSString stringWithFormat:@"The soldiers' key maps in %@ couldn't be written. The game starts with the keys it had.", [data stringByAppendingPathComponent:@"game"]];
         [a runModal]; cv = controls_state(game, data) ?: keys;
     }
-    [@{@"screenShape": val(shape), @"frameRate": val(fps), @"novaWorld": val(nova), @"router": val(router), @"controls": cv} writeToFile:plistPath atomically:YES];
+    [@{@"screenShape": val(shape), @"frameRate": val(fps), @"novaWorld": val(nova), @"router": val(router), @"controls": cv, CRASHLOG_KEY: crashRow.choices[crashRow.index][@"value"]} writeToFile:plistPath atomically:YES];
     apply(val(shape), val(fps), val(nova), val(router), cv);
     pad_env(game, data, cv);
     return 1;
