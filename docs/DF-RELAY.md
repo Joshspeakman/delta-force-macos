@@ -51,9 +51,12 @@ addresses with `(server)`.
 and its sockets are bound on 127.0.0.1 at `base + 2000 k + port % 2000`. Netsock answers every peer at that peer's
 address on port 3568, so two copies on one computer need two addresses; this gives them those.
 
-The relay carries that network between computers. At the game's first network call `df_relay.c` says hello to the
-relay and gets its copy number: the host 1, joiners 2-9. On each computer the bridge stands in for the other players'
-copies: a socket bound where copy *j*'s port *p* would be. A datagram the game sends to 127.0.0.*j*:*p* lands on that
+The relay carries that network between computers. Each player has a number at the relay: the host 1, joiners 2-9. On
+its own computer the host is always copy 1 and a joiner always copy 2, so the game never waits for the relay: from the
+game's first network call `df_relay.c` says hello beside it, and a joiner who starts before the host is tried again
+every 2 s ("waiting for the host's room") until the room is there. The bridge swaps a joiner's own number with 2 as it
+carries datagrams. On each computer the bridge stands in for the other players' copies: a socket bound where copy *j*'s
+port *p* would be. A datagram the game sends to 127.0.0.*j*:*p* lands on that
 stand-in, goes to the relay for player *j*, and comes out of the stand-in for this copy on player *j*'s computer, into
 its game's port. The games see each other at 127.0.0.*j*, exactly as two copies on one Mac, which is how multiplayer
 was first tested. With the relay on, the DHT and the router are off.
@@ -67,7 +70,7 @@ was first tested. With the relay on, the DHT and the router are off.
 | `DF_RELAY_CODE` | Host: the room code to ask for (shown in the launch window before the game starts) |
 | `DF_RELAY_BUILD` | The first 16 hex digits of the game executable's SHA-256: the relay keeps different builds apart |
 | `DF_RELAY_NAME` | The host's name, for the relay's log |
-| `DF_RELAY_STATUS` | A file rewritten with `state=`, `room=`, `player=`, `message=` lines (the launch window shows a last error) |
+| `DF_RELAY_STATUS` | A file rewritten with `state=` (connecting, waiting, hosting, joined, error), `room=`, `player=`, `message=` lines (the launch window shows a last error) |
 | `W32_NETVIRT_BASE` | Where the virtual network's ports start on this computer (30000; tests on one computer move one copy) |
 
 ## Wire protocol (DFR1)
@@ -126,5 +129,7 @@ every player and exits 0.
 ```
 cd recomp/relay && python3 -m unittest test_dfrelay
 cd recomp && cc -O1 -DDF_EDITION -I runtime -I runtime/win32 -o /tmp/dfrelay_harness tests/dfrelay_harness.c runtime/win32/df_relay.c -pthread
-python3 tests/dfrelay_e2e.py /tmp/dfrelay_harness
+python3 tests/dfrelay_e2e.py /tmp/dfrelay_harness      # also: a joiner before the host, another build, two joiners
+python3 tests/relay_game_test.py --app work/df1/app/DeltaForce --exe work/df1/Df.exe --game <Delta Force folder> --work <scratch>
+python3 tests/relay_game_test.py --no-relay ...        # the same two copies on the virtual network alone
 ```

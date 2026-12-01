@@ -29,7 +29,7 @@ static int game_socket(int own)
 int main(int argc, char **argv)
 {
     int own = dfrelay_copy();
-    printf("%s: copy %d\n", argv[1], own); fflush(stdout);
+    printf("%s: copy %d here\n", argv[1], own); fflush(stdout);
     if (!own) return 1;
     int s = game_socket(own); char b[2048];
     if (!strcmp(argv[1], "host")) {
@@ -44,6 +44,12 @@ int main(int argc, char **argv)
             printf("host: %zd bytes from copy %d port %u\n", n, k, vp); fflush(stdout);
         }
         return 0;
+    }
+    for (int w = 0; w < 300 && getenv("DF_RELAY_STATUS"); w++) {   /* the room joined (a joiner may start before the host) */
+        FILE *f = fopen(getenv("DF_RELAY_STATUS"), "r"); char st[256] = ""; if (f) { size_t r = fread(st, 1, sizeof st - 1, f); st[r] = 0; fclose(f); }
+        if (strstr(st, "state=joined")) break;
+        if (strstr(st, "state=error")) { printf("join: %s", st); return 1; }
+        usleep(100000);
     }
     struct sockaddr_in to; memset(&to, 0, sizeof to); to.sin_family = AF_INET; to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     to.sin_port = htons(w32_netvirt_real(1, 3568));

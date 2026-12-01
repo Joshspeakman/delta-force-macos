@@ -37,11 +37,41 @@ def main():
         assert 'player=2' in open(f'{tmp}/join.txt').read()
         out, _ = host.communicate(timeout=30)
         assert 'host: copy 1' in out and 'from copy 2 port 3568' in out, out
-        wrong = subprocess.run([h, 'join'], env=dict(base, DF_ROOM='BBBBBB', W32_NETVIRT_BASE='10000', DF_RELAY_STATUS=f'{tmp}/wrong.txt'),
-                               capture_output=True, text=True, timeout=30)
+        # a joiner first: it waits for the host's room, then plays (here the host comes 4 s later, another room)
+        early = subprocess.Popen([h, 'join'], env=dict(base, DF_ROOM='TMV4Q2', W32_NETVIRT_BASE='10000', DF_RELAY_STATUS=f'{tmp}/early.txt'),
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(4)
+        assert 'state=waiting' in open(f'{tmp}/early.txt').read()
+        late = subprocess.Popen([h, 'host', '12'], env=dict(base, DF_ROOM='host', DF_RELAY_CODE='TMV4Q2', DF_RELAY_NAME='Late',
+                                                            W32_NETVIRT_BASE='30000', DF_RELAY_STATUS=f'{tmp}/late.txt'), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        out, _ = early.communicate(timeout=60)
+        print(out, end='')
+        assert early.returncode == 0 and 'player=2' in open(f'{tmp}/early.txt').read(), out
+        late.terminate()
+        # a code that is wrong for good: the joiner waits too (the host may yet come), saying so
+        wrong = subprocess.Popen([h, 'join'], env=dict(base, DF_ROOM='BBBBBB', W32_NETVIRT_BASE='10000', DF_RELAY_STATUS=f'{tmp}/wrong.txt'),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(3)
         said = open(f'{tmp}/wrong.txt').read()
-        assert wrong.returncode != 0 and 'no such room' in said, said
-        print('dfrelay e2e: OK (host copy 1, joiner copy 2, datagrams both ways in order with their virtual addresses, a wrong room refused)')
+        wrong.terminate()
+        assert 'waiting for the host' in said, said
+        bad = subprocess.run([h, 'join'], env=dict(base, DF_ROOM='TMV4Q2', DF_RELAY_BUILD='1111111111111111', W32_NETVIRT_BASE='10000',
+                                                    DF_RELAY_STATUS=f'{tmp}/bad.txt'), capture_output=True, text=True, timeout=30)
+        assert bad.returncode != 0 and 'version' in open(f'{tmp}/bad.txt').read()
+        # two joiners at once (players 2 and 3 at the relay, each copy 2 on its own computer)
+        host3 = subprocess.Popen([h, 'host', '15'], env=dict(base, DF_ROOM='host', DF_RELAY_CODE='QMX7KD', W32_NETVIRT_BASE='30000',
+                                                             DF_RELAY_STATUS=f'{tmp}/h3.txt'), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(1)
+        js = [subprocess.Popen([h, 'join'], env=dict(base, DF_ROOM='QMX7KD', W32_NETVIRT_BASE=b, DF_RELAY_STATUS=f'{tmp}/j{b}.txt'),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for b in ('10000', '5000')]
+        outs = [j.communicate(timeout=60)[0] for j in js]
+        print(''.join(outs), end='')
+        assert all(j.returncode == 0 for j in js), outs
+        players = sorted(open(f'{tmp}/j{b}.txt').read().split('player=')[1].strip() for b in ('10000', '5000'))
+        assert players == ['2', '3'], players
+        hout, _ = host3.communicate(timeout=30)
+        assert 'from copy 2 port 3568' in hout and 'from copy 3 port 3568' in hout, hout
+        print('dfrelay e2e: OK (host copy 1, joiner copy 2, datagrams both ways in order with their virtual addresses; a joiner before the host waits, then plays; an unknown room waits; another build refused; two joiners at once)')
     finally:
         relay.terminate(); relay.wait(timeout=10)
 

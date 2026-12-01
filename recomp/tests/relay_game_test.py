@@ -14,6 +14,7 @@ import argparse, hashlib, os, socket, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ap = argparse.ArgumentParser()
+ap.add_argument('--no-relay', action='store_true', help="the same on the virtual network alone, no relay (W32_NETVIRT 1 and 2): what was there before")
 ap.add_argument('--app', required=True); ap.add_argument('--exe', required=True); ap.add_argument('--game', required=True); ap.add_argument('--work', required=True)
 a = ap.parse_args()
 app, exe, work = (os.path.realpath(p) for p in (a.app, a.exe, a.work))
@@ -34,8 +35,9 @@ try:
 
     def copy(who, base, script, extra, seconds):
         d = os.path.join(work, who)
-        env = dict(os.environ, DS_TEST='1', W32_AUDIO_MUTE='1', W32_NETLOG='1', DF_RELAY=f'127.0.0.1:{rp}', DF_RELAY_BUILD=build,
-                   DF_RELAY_STATUS=os.path.join(d, 'status.txt'), W32_NETVIRT_BASE=str(base), DS_SCRIPT=script.replace('@', d), **extra)
+        env = dict(os.environ, DS_TEST='1', W32_AUDIO_MUTE='1', W32_NETLOG='1', DS_SCRIPT=script.replace('@', d))
+        if a.no_relay: env.update(W32_NETVIRT='1' if who == 'host' else '2', DF_NO_P2P='1', DS_NO_PORTMAP='1')
+        else: env.update(DF_RELAY=f'127.0.0.1:{rp}', DF_RELAY_BUILD=build, DF_RELAY_STATUS=os.path.join(d, 'status.txt'), W32_NETVIRT_BASE=str(base), **extra)
         p = subprocess.Popen(['timeout', str(seconds), app, '--exe', exe, '--game', a.game, '--data', d], env=env,
                              stdout=open(os.path.join(work, who + '.log'), 'w'), stderr=subprocess.STDOUT)
         procs.append(p); return p
@@ -55,14 +57,17 @@ finally:
         p.terminate()
     relay.terminate(); relay.wait(timeout=10)
 
-hs = open(os.path.join(work, 'host', 'status.txt')).read(); js = open(os.path.join(work, 'join', 'status.txt')).read()
+read = lambda f: open(f).read() if os.path.exists(f) else ''
+hs = read(os.path.join(work, 'host', 'status.txt')); js = read(os.path.join(work, 'join', 'status.txt'))
 hl = open(os.path.join(work, 'host.log'), errors='replace').read(); jl = open(os.path.join(work, 'join.log'), errors='replace').read()
 import re
 def came_from(log, lo, hi):                              # datagrams that arrived from a copy's port range (winsock.c vreal)
     return sum(1 for m in re.finditer(r'recvfrom \S+ \d+ bytes from 127\.0\.0\.1:(\d+)', log) if lo <= int(m.group(1)) < hi)
 from_joiner = came_from(hl, 30000 + 2000 * 2, 30000 + 2000 * 3)          # the joiner, copy 2, on the host's Mac
-from_host = came_from(jl, 10000 + 2000 * 1, 10000 + 2000 * 2)            # the host, copy 1, on the joiner's
-ok = 'state=hosting' in hs and 'player=1' in hs and 'state=joined' in js and 'player=2' in js and from_joiner >= 50 and from_host >= 50 and os.path.exists(later)
-print('relay game test: %s (host %s, joiner %s; datagrams from the joiner %d, from the host %d); screenshots in %s' % (
-    'OK' if ok else 'FAILED', 'player 1' if 'player=1' in hs else hs.strip(), 'player 2' if 'player=2' in js else js.strip(), from_joiner, from_host, work))
+from_host = came_from(jl, (30000 if a.no_relay else 10000) + 2000 * 1, (30000 if a.no_relay else 10000) + 2000 * 2)   # the host, copy 1, on the joiner's
+relayed = a.no_relay or ('state=hosting' in hs and 'player=1' in hs and 'state=joined' in js and 'player=2' in js)
+ok = relayed and from_joiner >= 50 and from_host >= 50 and os.path.exists(later)
+print('%s game test: %s (host %s, joiner %s; datagrams from the joiner %d, from the host %d); screenshots in %s' % (
+    'virtual network' if a.no_relay else 'relay', 'OK' if ok else 'FAILED', 'copy 1' if a.no_relay else 'player 1' if 'player=1' in hs else hs.strip(),
+    'copy 2' if a.no_relay else 'player 2' if 'player=2' in js else js.strip(), from_joiner, from_host, work))
 sys.exit(0 if ok else 1)
