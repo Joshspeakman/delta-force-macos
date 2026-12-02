@@ -5,6 +5,7 @@ over the virtual network through the relay; then a joiner with a wrong code is r
 
   cc -O1 -DDF_EDITION -I runtime -I runtime/win32 -o /tmp/dfrelay_harness tests/dfrelay_harness.c runtime/win32/df_relay.c -pthread
   python3 tests/dfrelay_e2e.py /tmp/dfrelay_harness          (from recomp/)
+  RELAY_E2E_ADDR=host:port python3 tests/dfrelay_e2e.py ...  (against a running relay instead, e.g. one on Edgegap)
 """
 import os, socket, subprocess, sys, tempfile, time
 
@@ -19,11 +20,12 @@ def free():
 
 def main():
     h = os.path.abspath(sys.argv[1]); tmp = tempfile.mkdtemp(prefix='dfrelay-e2e-'); rp = free()
-    relay = subprocess.Popen([sys.executable, '-u', os.path.join(HERE, '..', 'relay', 'dfrelay.py'), '--port', str(rp), '--host', '127.0.0.1'],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    remote = os.environ.get('RELAY_E2E_ADDR', '').strip()
+    relay = None if remote else subprocess.Popen([sys.executable, '-u', os.path.join(HERE, '..', 'relay', 'dfrelay.py'), '--port', str(rp), '--host', '127.0.0.1'],
+                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.7)
-        base = dict(os.environ, DF_RELAY=f'127.0.0.1:{rp}', DF_RELAY_BUILD='0123456789abcdef')
+        base = dict(os.environ, DF_RELAY=remote or f'127.0.0.1:{rp}', DF_RELAY_BUILD='0123456789abcdef')
         host = subprocess.Popen([h, 'host', '10'], env=dict(base, DF_ROOM='host', DF_RELAY_CODE='K7QM4P', DF_RELAY_NAME='Tester',
                                                             W32_NETVIRT_BASE='30000', DF_RELAY_STATUS=f'{tmp}/host.txt'),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -73,7 +75,7 @@ def main():
         assert 'from copy 2 port 3568' in hout and 'from copy 3 port 3568' in hout, hout
         print('dfrelay e2e: OK (host copy 1, joiner copy 2, datagrams both ways in order with their virtual addresses; a joiner before the host waits, then plays; an unknown room waits; another build refused; two joiners at once)')
     finally:
-        relay.terminate(); relay.wait(timeout=10)
+        if relay: relay.terminate(); relay.wait(timeout=10)
 
 
 if __name__ == '__main__':
