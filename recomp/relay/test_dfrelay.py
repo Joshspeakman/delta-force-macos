@@ -1,6 +1,7 @@
 """dfrelay.py against real loopback UDP sockets: the cookie handshake, rooms, DATA both ways, keys, leaving, limits.
 Run: python3 -m unittest test_dfrelay (from this folder)."""
 import asyncio
+import hashlib
 import socket
 import struct
 import unittest
@@ -143,6 +144,51 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         h = await self.room()
         again = await h.hello(f'DFR1 host {BUILD} K7QM4P Tester')
         self.assertEqual((again[0], again[1], again[2]), (R.WELCOME, 1, h.key))
+
+    async def listed(self, build=BUILD):
+        c = Client(self.port)
+        b = struct.pack('>BBI', R.LIST, 0, 0) + b'\0\0\0\0' + f'DFR1 list {build}'.encode()
+        c.s.send(b + b'\0' * (64 - len(b)))
+        kind, _, _, body = await c.recv()
+        self.assertEqual(kind, R.COOKIE)
+        b = struct.pack('>BBI', R.LIST, 0, 0) + body[:4] + f'DFR1 list {build}'.encode()
+        c.s.send(b + b'\0' * (64 - len(b)))
+        kind, _, _, body = await c.recv()
+        self.assertEqual(kind, R.ROOMS)
+        return [l.split('\t') for l in body.decode().splitlines()]
+
+    async def test_public_rooms_are_listed_with_their_players_and_lock(self):
+        pw = hashlib.sha256(b'room:hunter').hexdigest()[:16]
+        await Client(self.port).hello(f'DFR1 host {BUILD} K7QM4P pub Night Ops')
+        await Client(self.port).hello(f'DFR1 host {BUILD} TMV4Q2 pub:{pw} Locked one')
+        await Client(self.port).hello(f'DFR1 host {BUILD} QMX7KD priv Hidden')
+        await Client(self.port).hello(f'DFR1 host fedcba9876543210 BBBBBB pub Other build')
+        await Client(self.port).hello(f'DFR1 join K7QM4P {BUILD} -')
+        rooms = await self.listed()
+        self.assertEqual(rooms, [['K7QM4P', '2', '9', '0', "Night Ops"], ['TMV4Q2', '1', '9', '1', 'Locked one']])
+        self.assertEqual(await self.listed('0000000000000000'), [])
+        self.assertIsNone(R.listing('OldHost'))                                    # an older host's name: private
+        self.assertIsNone(R.listing('pub:xyz'))
+        self.assertEqual(R.listing('priv'), (False, ''))
+
+    async def test_a_password_is_needed_to_join_a_locked_room(self):
+        pw = hashlib.sha256(b'room:hunter').hexdigest()[:16]
+        await Client(self.port).hello(f'DFR1 host {BUILD} TMV4Q2 priv:{pw} Locked')
+        self.assertEqual((await Client(self.port).hello(f'DFR1 join TMV4Q2 {BUILD}'))[3], b'wrong password')
+        self.assertEqual((await Client(self.port).hello(f'DFR1 join TMV4Q2 {BUILD} -'))[3], b'wrong password')
+        self.assertEqual((await Client(self.port).hello(f'DFR1 join TMV4Q2 {BUILD} 0123456789abcdef'))[3], b'wrong password')
+        kind, slot, _, _ = await Client(self.port).hello(f'DFR1 join TMV4Q2 {BUILD} {pw}')
+        self.assertEqual((kind, slot), (R.WELCOME, 2))
+
+    async def test_a_list_without_its_cookie_gets_only_a_cookie(self):
+        c = Client(self.port)
+        await Client(self.port).hello(f'DFR1 host {BUILD} K7QM4P pub Open')
+        b = struct.pack('>BBI', R.LIST, 0, 0) + b'abcd' + f'DFR1 list {BUILD}'.encode()
+        c.s.send(b + b'\0' * (64 - len(b)))
+        kind, _, _, _ = await c.recv()
+        self.assertEqual(kind, R.COOKIE)
+        c.s.send(b[:20])                                                           # short: no answer at all
+        self.assertIsNone(await c.recv(0.3))
 
 
 if __name__ == '__main__':

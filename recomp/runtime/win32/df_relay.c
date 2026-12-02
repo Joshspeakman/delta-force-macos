@@ -11,7 +11,7 @@
  * (127.0.0.1) and Internet's address box takes 127.0.0.1.
  *
  * On with DF_RELAY=<relay host[:port]> and DF_ROOM=host|<room code> (the launch window sets them, with DF_RELAY_CODE,
- * DF_RELAY_BUILD, DF_RELAY_NAME and DF_RELAY_STATUS, as the other ports' relay.c). On its own computer the host is
+ * DF_RELAY_BUILD, DF_RELAY_NAME, DF_RELAY_PUBLIC, DF_RELAY_PASS and DF_RELAY_STATUS, as the other ports' relay.c). On its own computer the host is
  * always copy 1 and a joiner always copy 2, so the game never waits for the relay: the handshake runs beside it, a
  * joiner's tried again until the host's room is there ("waiting for the host's room"), and the bridge swaps a joiner's
  * own number at the relay with 2 as it carries datagrams. The DHT and the router are off. */
@@ -186,10 +186,13 @@ static void *handshake(void *arg)
     (void)arg; char why[300]; uint8_t req[200], ans[600]; int said_wait = 0; ssize_t n = -1;
     status("state=connecting\n");
     while ((rfd = dial(why, sizeof why)) < 0) { status("state=error\nmessage=%s\n", why); sleep(5); }
-    char hello[160];
-    const char *build = cfg("DF_RELAY_BUILD") ? cfg("DF_RELAY_BUILD") : "unknown";
-    if (hosting()) snprintf(hello, sizeof hello, "DFR1 host %s %s %s", build, cfg("DF_RELAY_CODE") ? cfg("DF_RELAY_CODE") : "*", cfg("DF_RELAY_NAME") ? cfg("DF_RELAY_NAME") : "player");
-    else snprintf(hello, sizeof hello, "DFR1 join %s %s", cfg("DF_ROOM"), build);
+    char hello[118];                                   /* (the HELLO is 128 bytes: 10 of header and cookie, then this) */
+    const char *build = cfg("DF_RELAY_BUILD") ? cfg("DF_RELAY_BUILD") : "unknown", *pass = cfg("DF_RELAY_PASS");
+    /* a host's listing: "pub" (in the relay's room list) or "priv" (its code only), and ":<password hash>" when the
+     * room has a password; then the room's name. A joiner gives the hash of the password it was told, or "-". */
+    if (hosting()) snprintf(hello, sizeof hello, "DFR1 host %s %s %s%s%s %.32s", build, cfg("DF_RELAY_CODE") ? cfg("DF_RELAY_CODE") : "*",
+                            cfg("DF_RELAY_PUBLIC") ? "pub" : "priv", pass ? ":" : "", pass ? pass : "", cfg("DF_RELAY_NAME") ? cfg("DF_RELAY_NAME") : "player");
+    else snprintf(hello, sizeof hello, "DFR1 join %s %s %s", cfg("DF_ROOM"), build, pass ? pass : "-");
     for (;;) {
         /* HELLO: [1][0][key 0][cookie][text], padded to 128 bytes (the relay answers it with less) */
         memset(req, 0, sizeof req); req[0] = R_HELLO; memcpy(req + 10, hello, strlen(hello));

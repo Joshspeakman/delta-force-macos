@@ -5,8 +5,11 @@ between the room's players by player number (the host 1, joiners 2-9). Nothing i
 
 Wire format (runtime/win32/df_relay.c speaks the same; docs/DF-RELAY.md). Every datagram starts
 [u8 type][u8 player][u32 key, big-endian]:
-  01 HELLO   client -> relay  key 0, then [u32 cookie][text]: "DFR1 host <build> <CODE|*> <name>" or
-                              "DFR1 join <CODE> <build>"; at least 64 bytes (the client pads it)
+  01 HELLO   client -> relay  key 0, then [u32 cookie][text]: "DFR1 host <build> <CODE|*> <listing> <name>" or
+                              "DFR1 join <CODE> <build> <password hash|->"; at least 64 bytes (the client pads it).
+                              <listing>: "pub" (in the room list) or "priv" (its code only), then ":<password hash>"
+                              when the room has a password (16 hex digits of SHA-256("room:" + password): the relay
+                              never sees the password itself). (An older host's <name> in its place: private, none.)
   02 COOKIE  relay -> client  [u32 cookie]: send HELLO again with it (proves the address is the sender's own; a reply
                               is always smaller than the HELLO it answers, so the relay is no use as an amplifier)
   03 WELCOME relay -> client  player = this player's number, key = theirs, then the room's code
@@ -14,7 +17,11 @@ Wire format (runtime/win32/df_relay.c speaks the same; docs/DF-RELAY.md). Every 
              relay -> client  player = from whom, key = the receiver's, the same after it
   05 BYE     client -> relay  leaving (the host: the room closes, and every joiner is told)
   06 PING / 07 PONG           keepalive (the same datagram back); a player silent for IDLE seconds is dropped
-  08 ERROR   relay -> client  text: "no such room", "room full", "room code in use", "bad room code",
+  09 LIST    client -> relay  key 0, then [u32 cookie]["DFR1 list <build>"], at least 64 bytes: answered with a
+                              COOKIE first, as HELLO is; then
+  0A ROOMS   relay -> client  the public rooms of that build, a line each: "CODE<TAB>players<TAB>9<TAB>locked 0|1<TAB>
+                              name", at most ROOMS_BYTES of them
+  08 ERROR   relay -> client  text: "no such room", "room full", "room code in use", "bad room code", "wrong password",
                               "version: ...", "the host left", "too many wrong codes, wait a minute",
                               "relay full, try again later", "the relay is shutting down"
 
@@ -36,7 +43,7 @@ import struct
 import time
 import urllib.request
 
-HELLO, COOKIE, WELCOME, DATA, BYE, PING, PONG, ERROR = range(1, 9)
+HELLO, COOKIE, WELCOME, DATA, BYE, PING, PONG, ERROR, LIST, ROOMS = range(1, 11)
 VERSION = 'DFR1'
 ALPHABET = 'BCDFGHJKMPQRTVWXY2346789'            # no vowels (no words), no 0/O, 1/I/L, 5/S: read out loud safely
 CODE_LEN = 6
@@ -48,6 +55,7 @@ BAD_JOINS_PER_MIN = 20
 IDLE = 30
 MIN_HELLO = 64
 MAX_DATAGRAM = 4106                              # header 10 + 4096
+ROOMS_BYTES = 1100                               # a room list fits one datagram anywhere
 
 log = logging.getLogger('dfrelay')
 
@@ -68,8 +76,21 @@ class Player:
 
 
 class Room:
-    def __init__(self, code, build, name):
+    def __init__(self, code, build, name, public=False, password=''):
         self.code, self.build, self.name, self.players = code, build, name, {}
+        self.public, self.password = public, password
+
+
+def listing(word):
+    """A host's <listing> word: (public, password hash), or None when it is an older host's name."""
+    kind, _, pw = word.partition(':')
+    if kind not in ('pub', 'priv') or (pw and (len(pw) != 16 or any(c not in '0123456789abcdef' for c in pw))):
+        return None
+    return kind == 'pub', pw
+
+
+def clean(name):
+    return ''.join(c for c in name if c.isprintable() and c != '\t')[:32].strip()
 
 
 class Relay(asyncio.DatagramProtocol):
@@ -122,6 +143,8 @@ class Relay(asyncio.DatagramProtocol):
         kind, slot, key = struct.unpack_from('>BBI', data)
         if kind == HELLO:
             return self.hello(data, addr)
+        if kind == LIST:
+            return self.list(data, addr)
         p = self.by_key.get(key)
         if not p:
             return                                      # not a player: nothing is answered
@@ -136,6 +159,26 @@ class Relay(asyncio.DatagramProtocol):
             self.send(addr, PONG, 0, key, data[6:][:32])
         elif kind == BYE:
             self.leave(p, 'left')
+
+    def list(self, data, addr):
+        if len(data) < MIN_HELLO:
+            return
+        c = data[6:10]
+        if c == b'\0\0\0\0' or not self.cookie_ok(addr, c):
+            self.send(addr, COOKIE, 0, 0, self.cookie(addr, int(time.time() // 60)))
+            return
+        text = data[10:].split(b'\0', 1)[0].decode('utf-8', 'replace').split()
+        if len(text) < 3 or text[0] != VERSION or text[1] != 'list':
+            return self.error(addr, 0, f'version: this relay speaks {VERSION}')
+        body = b''
+        for r in sorted(self.rooms.values(), key=lambda r: (-len(r.players), r.name)):
+            if not r.public or r.build != text[2][:32] or 1 not in r.players:
+                continue
+            line = f'{r.code}\t{len(r.players)}\t{PLAYERS}\t{1 if r.password else 0}\t{r.name}\n'.encode()
+            if len(body) + len(line) > ROOMS_BYTES:
+                break
+            body += line
+        self.send(addr, ROOMS, 0, 0, body)
 
     def hello(self, data, addr):
         if len(data) < MIN_HELLO:
@@ -168,10 +211,12 @@ class Relay(asyncio.DatagramProtocol):
             if want in self.rooms:
                 self.bad[ip].append(time.monotonic())   # (it shows the code exists)
                 return self.error(addr, 0, 'room code in use')
-            room = Room(want, text[2][:32], ' '.join(text[4:])[:32])
+            how = listing(text[4]) if len(text) >= 5 else None
+            public, password = how or (False, '')
+            room = Room(want, text[2][:32], clean(' '.join(text[5:] if how else text[4:])), public, password)
             self.rooms[want] = room
             self.join(room, 1, addr)
-            log.info('%s: hosting %s', ip, want)
+            log.info('%s: hosting %s (%s%s)', ip, want, 'public' if public else 'private', ', password' if password else '')
         elif text[1] == 'join':
             if self.refused(ip):
                 return self.error(addr, 0, 'too many wrong codes, wait a minute')
@@ -181,6 +226,9 @@ class Relay(asyncio.DatagramProtocol):
                 return self.error(addr, 0, 'no such room')
             if text[3][:32] != room.build:
                 return self.error(addr, 0, 'version: the host plays another build of the game')
+            if room.password and (len(text) < 5 or not hmac.compare_digest(text[4], room.password)):
+                self.bad[ip].append(time.monotonic())
+                return self.error(addr, 0, 'wrong password')
             free = [s for s in range(2, PLAYERS + 1) if s not in room.players]
             if not free:
                 return self.error(addr, 0, 'room full')
