@@ -2,17 +2,21 @@
 """df_art.py <game folder> <art folder> [--no-downloads]
 
 The launch window's and the icon's art (install.sh), written to the data folder's art/ (never to this project):
-  logo.png      the game's logo with transparency: from Steam's store page for the game (app 32620 / 32630); without a
-                download, Delta Force's dagger cut from its own splash screen (Dfbase.pff DFSPLASH.PCX); Delta Force 2
-                then has none (the window writes the title)
+  logo.png      the game's logo with transparency: from Steam's store page for the game (app 32620 / 32630; logo_2x.png when
+                Steam has one, else logo.png); without a download, Delta Force's dagger cut from its own splash screen
+                (Dfbase.pff DFSPLASH.PCX); Delta Force 2 then has none (the window writes the title)
   backdrop.jpg  Steam's library background (a red texture for Delta Force, a gold one for Delta Force 2)
   shot.jpg      one of the screenshots on the store page (400x300), for the launch window's banner (a soldier firing at sunset in
                 Delta Force, the train firefight in Delta Force 2); without it the banner is the logo on the background
   menu.png/jpg  without that download, the game's own main-menu screen (DF_MAIN.PCX / DF2_MAIN.JPG): the launch
                 window's backdrop then (the icon keeps a plain tile; the screen is too busy behind the logo)
+  scene-<n>.png/jpg  the backdrop's slides, from the game itself: Delta Force's own menu, loading and campaign screens
+                (Dfbase.pff), Delta Force 2's intro (DF2INTRO.BIK, with ffmpeg when it is installed) and its own screens
+  portrait.png/jpg  the framed portrait without a download (Delta Force's sniper screen; a frame of Delta Force 2's intro)
+  store-portrait.jpg, store-shot-<n>.jpg  Steam's library capsule and the store page's screenshots
 Only the standard library: NovaLogic's PFF3 archives and 8-bit PCX images are read here, PNG is written here.
 """
-import json, os, struct, sys, urllib.request, zlib
+import json, os, shutil, struct, subprocess, sys, tempfile, urllib.request, zlib
 
 def pff_read(path, name):
     """a file from a PFF3 archive: 20-byte header (size, 'PFF3', count, record size, records' offset), then records of
@@ -91,13 +95,45 @@ def dagger(game, out):
         out_rows.append(bytes(line))
     png_write(out, x1 - x0, y1 - y0, out_rows, alpha=True); return True
 
+DF1_SCENES = ['SNIPER.PCX', 'MENU.PCX']           # (the other screens are mostly the menus' empty panels)
+DF2_SCENES = ['DF2_MAIN.JPG']
+DF2_INTRO = [12, 22, 30, 40, 66]          # seconds into DF2INTRO.BIK
+def scenes(game, art, df2):
+    """the slides from the game's own files: menu and loading screens; Delta Force 2's intro"""
+    n = 0
+    if df2:
+        ffmpeg = shutil.which('ffmpeg') or next((p for p in ('/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg') if os.path.exists(p)), None)
+        intro = next((os.path.join(game, f) for f in os.listdir(game) if f.lower() == 'df2intro.bik'), None)
+        for t in DF2_INTRO if ffmpeg and intro else []:
+            out = os.path.join(art, 'scene-%d.jpg' % (n + 1))
+            if not os.path.exists(out):
+                subprocess.run([ffmpeg, '-v', 'error', '-y', '-ss', str(t), '-i', intro, '-frames:v', '1', '-vf', 'scale=1280:-2:flags=lanczos,unsharp=5:5:0.6', '-q:v', '2', out + '.part.jpg'], capture_output=True)
+                if os.path.exists(out + '.part.jpg') and os.path.getsize(out + '.part.jpg') > 15000: os.replace(out + '.part.jpg', out)
+                elif os.path.exists(out + '.part.jpg'): os.remove(out + '.part.jpg')
+            if os.path.exists(out): n += 1
+        if ffmpeg and intro and not os.path.exists(os.path.join(art, 'portrait.jpg')):
+            subprocess.run([ffmpeg, '-v', 'error', '-y', '-ss', '30', '-i', intro, '-frames:v', '1', '-q:v', '2', os.path.join(art, 'portrait.jpg')], capture_output=True)
+        for name in DF2_SCENES:
+            d = pff_read(os.path.join(game, 'Df2.pff'), name)
+            if d and len(d) > 20000: n += 1; open(os.path.join(art, 'scene-%d.jpg' % n), 'wb').write(d)
+    else:
+        for name in DF1_SCENES:
+            d = pff_read(os.path.join(game, 'Dfbase.pff'), name)
+            if not d: continue
+            n += 1; out = os.path.join(art, 'scene-%d.png' % n)
+            if not os.path.exists(out): png_write(out, *pcx_rgb(d))
+            if name == 'SNIPER.PCX' and not os.path.exists(os.path.join(art, 'portrait.png')): png_write(os.path.join(art, 'portrait.png'), *pcx_rgb(d))
+    return n
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]; nodl = '--no-downloads' in sys.argv
     game, art = args[0], args[1]; os.makedirs(art, exist_ok=True)
     df2 = os.path.exists(os.path.join(game, 'Df2.exe')); app = 32630 if df2 else 32620
     cdn = 'https://cdn.cloudflare.steamstatic.com/steam/apps/%d/' % app
     got = []
-    if not nodl and download(cdn + 'logo.png', os.path.join(art, 'logo.png'), b'\x89PNG'): got.append('logo (Steam)')
+    # the logo: Steam's double-size one first (Delta Force 2's: 1280x720, sharp in the launch window's title on a Retina
+    # display; Delta Force has none, 404), else the 1x one
+    if not nodl and any(download(cdn + n, os.path.join(art, 'logo.png'), b'\x89PNG') for n in ('logo_2x.png', 'logo.png')): got.append('logo (Steam)')
     if not nodl and download(cdn + 'library_hero.jpg', os.path.join(art, 'backdrop.jpg'), b'\xff\xd8\xff'): got.append('backdrop (Steam)')
     if not nodl and screenshot(app, os.path.join(art, 'shot.jpg')): got.append('screenshot (Steam)')
     if not os.path.exists(os.path.join(art, 'logo.png')) and not df2 and dagger(game, os.path.join(art, 'logo.png')): got.append('logo (splash screen)')
@@ -108,6 +144,18 @@ def main():
         else:
             d = pff_read(os.path.join(game, 'Dfbase.pff'), 'DF_MAIN.PCX')
             if d: png_write(os.path.join(art, 'menu.png'), *pcx_rgb(d)); got.append('backdrop (main menu)')
+    if not nodl and download(cdn.replace('cdn.cloudflare.steamstatic.com/steam', 'shared.akamai.steamstatic.com/store_item_assets/steam') + 'library_600x900_2x.jpg',
+                             os.path.join(art, 'store-portrait.jpg'), b'\xff\xd8\xff'): got.append('capsule (Steam)')
+    if not nodl:
+        try:
+            with urllib.request.urlopen('https://store.steampowered.com/api/appdetails?appids=%d&filters=screenshots' % app, timeout=20) as r:
+                shots = [x['path_full'].split('?')[0] for x in json.load(r)[str(app)]['data']['screenshots']]
+        except Exception:
+            shots = []
+        for k, u in enumerate(shots[:6]):
+            if download(u, os.path.join(art, 'store-shot-%d.jpg' % (k + 1)), b'\xff\xd8\xff', 8000): got.append('screenshot %d (Steam)' % (k + 1))
+    k = scenes(game, art, df2)
+    if k: got.append('%d slides (the game)' % k)
     print(', '.join(got) or 'none')
     return 0 if got else 1
 

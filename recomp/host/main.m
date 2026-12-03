@@ -8,6 +8,7 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <GameController/GameController.h>
 #ifndef DS_BUILD
 #define DS_BUILD "dev"
 #endif
@@ -128,9 +129,13 @@ static void *render_thread(void *arg)
                                 CGContextRef cg = CGBitmapContextCreate(px, tw, th, 8, tw * 4, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
                                 CGImageRef img = CGBitmapContextCreateImage(cg);
                                 NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
-                                [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[NSString stringWithUTF8String:shot_path] atomically:YES];
+                                /* not atomically: that writes a temporary file elsewhere on the volume first, which the
+                                 * sandbox refuses on a data folder on another disk (the shot was lost without a word) */
+                                NSError *werr = nil;
+                                BOOL wrote = [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[NSString stringWithUTF8String:shot_path] options:0 error:&werr];
                                 CGImageRelease(img); CGContextRelease(cg); CGColorSpaceRelease(cs); free(px);
-                                fprintf(stderr, "DungeonSiegeNative: frame %u saved to %s\n", fno, shot_path);
+                                if (wrote) fprintf(stderr, "DungeonSiegeNative: frame %u saved to %s\n", fno, shot_path);
+                                else fprintf(stderr, "DungeonSiegeNative: frame %u not saved to %s: %s\n", fno, shot_path, werr.localizedDescription.UTF8String);
                             } else if (tex) fprintf(stderr, "DungeonSiegeNative: screenshot: unexpected pixel format %lu\n", (unsigned long)tex.pixelFormat);
                         }
                     }
@@ -156,6 +161,11 @@ typedef struct { uint32_t frame; double at; char kind[8]; int x, y; char path[51
 static Act acts[256]; static int nacts;
 static double vcur_x, vcur_y;          // virtual cursor in game (display mode) pixels
 static void post(uint32_t msg, uint32_t wp, uint32_t lp);
+static int captured;
+static double raw_fx, raw_fy, cursor_fx, cursor_fy;
+extern void w32_raw_mouse_move(int dx, int dy);
+extern void w32_raw_mouse_sample(int32_t *dx, int32_t *dy, int consume);
+static void capture(int on);
 static void rel_motion(double gx, double gy);   /* relative motion in game pixels, the real-input path */
 static uint32_t pos_lp(void);
 static void parse_script(void)
@@ -238,7 +248,7 @@ static const char *script_tick(uint32_t fno)       /* returns a screenshot path 
                                                                        like a real mouse, whatever the frame rate */
             int gx = a->x, gy = a->y;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                for (int k = 0; k < 500; k++) { rel_motion(gx / 500.0, gy / 500.0); usleep(1000); } });
+                for (int k = 0; k < 500; k++) { dispatch_async(dispatch_get_main_queue(), ^{ rel_motion(gx / 500.0, gy / 500.0); }); usleep(1000); } });
         }
         else if (!strcmp(a->kind, "key")) {
             if (fno == a->frame) { w32_keys[a->x & 0xff] = 0x80; post(0x100, (uint32_t)a->x, 1 | key_scan(a->x)); }
@@ -328,18 +338,35 @@ static void key_event(uint16_t code, int down, int repeat)
     /* Relative motion, applied to the game's cursor: the game reads it every frame, moves its own pointer by the
      * distance from the window centre and re-centres it (SetCursorPos). One scale for both axes: the picture is
      * shown aspect-correct (the 800x600 menus with bars at the sides). */
-    uint32_t mw, mh; dsr_mode_size(&mw, &mh);
-    double s = fmax(mw / self.bounds.size.width, mh / self.bounds.size.height);
-    rel_motion(e.deltaX * s, e.deltaY * s);
+    rel_motion(e.deltaX, e.deltaY);
 }
 - (void)mouseMoved:(NSEvent *)e { [self moved:e]; }
 @end
 static void rel_motion(double gx, double gy)
 {
-    static double fx, fy; fx += gx; fy += gy;
-    int dx = (int)fx, dy = (int)fy; fx -= dx; fy -= dy;
-    if (!dx && !dy) return;
+    /* Scripted motion originates on the render thread. Serialize it with real
+     * Cocoa events and capture resets before accessing the window or fractions. */
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ rel_motion(gx, gy); });
+        return;
+    }
+    if (!test_mode && !captured) return;
+    if (!isfinite(gx) || !isfinite(gy)) return;
+    /* Keep look sensitivity independent of the window and render resolution.
+     * Cocoa supplies host deltas; only the menu cursor is scaled to game pixels. */
+    raw_fx += gx; raw_fy += gy;
+    int rx = (int)fmax(-2147483647.0, fmin(2147483647.0, raw_fx));
+    int ry = (int)fmax(-2147483647.0, fmin(2147483647.0, raw_fy));
+    raw_fx -= rx; raw_fy -= ry;
+    w32_raw_mouse_move(rx, ry);
     uint32_t mw, mh; dsr_mode_size(&mw, &mh);
+    NSSize size = win.contentView.bounds.size;
+    double scale = fmax(mw / fmax(size.width, 1), mh / fmax(size.height, 1));
+    cursor_fx += gx * scale; cursor_fy += gy * scale;
+    int dx = (int)fmax(-1048576.0, fmin(1048576.0, cursor_fx));
+    int dy = (int)fmax(-1048576.0, fmin(1048576.0, cursor_fy));
+    cursor_fx -= dx; cursor_fy -= dy;
+    if (!dx && !dy) return;
     int x, y; w32_move_cursor(dx, dy, (int)mw, (int)mh, &x, &y); vcur_x = x; vcur_y = y;
     post(0x200, mk(), pos_lp());
 }
@@ -374,6 +401,7 @@ static void rel_motion(double gx, double gy)
 - (void)keyDown:(NSEvent *)e
 {
     if (e.modifierFlags & NSEventModifierFlagCommand) { [super keyDown:e]; return; }
+    if (e.keyCode == 0x6f) { if (!e.ARepeat) capture(!captured); return; } /* F12 */
     key_event(e.keyCode, 1, e.ARepeat);
     NSString *s = e.characters;
     for (NSUInteger k = 0; k < s.length; k++) {
@@ -382,7 +410,7 @@ static void rel_motion(double gx, double gy)
         if (w32_wide_to_mb(1252, &w, 1, &b, 1) == 1) post(0x102, b, 1);
     }
 }
-- (void)keyUp:(NSEvent *)e { key_event(e.keyCode, 0, 0); }
+- (void)keyUp:(NSEvent *)e { if (e.keyCode != 0x6f) key_event(e.keyCode, 0, 0); }
 - (void)flagsChanged:(NSEvent *)e
 {
     static const struct { uint16_t code; NSEventModifierFlags flag; } mods[] = {
@@ -393,13 +421,55 @@ static void rel_motion(double gx, double gy)
 }
 @end
 
+#ifdef DF_EDITION
+// ---------------------------------------------------------------- game controller (df_pad.h)
+static void pad_key(int vk, int down)                   /* through the keyboard's own path, as the key with that VK */
+{
+    for (uint16_t k = 0; k < 128; k++) if (keymap[k].vk == vk) { key_event(k, down, 0); return; }
+}
+static void pad_motion(double dx, double dy) { rel_motion(dx, dy); }
+static void pad_click(int down)
+{
+    if (down) { buttons |= 1; w32_keys[1] = 0x80; post(0x201, mk(), pos_lp()); }
+    else { buttons &= ~1u; w32_keys[1] = 0; post(0x202, mk(), pos_lp()); }
+}
+#include "df_pad.h"
+/* the controller read 250 times a second on the main thread (where the keyboard and mouse come in too): the one in use
+ * last (GCController.current), only while the game is the active app */
+static void pad_start(void)
+{
+    static dispatch_source_t t; static double last;
+    if (t) return;
+    t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(t, DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC, NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{
+        double now = CACurrentMediaTime(), dt = last ? now - last : 0; last = now;
+        PadState s = {0};
+        GCExtendedGamepad *g = (GCController.current ?: GCController.controllers.firstObject).extendedGamepad;
+        if (g && NSApp.active) {
+            s.lx = g.leftThumbstick.xAxis.value; s.ly = g.leftThumbstick.yAxis.value;
+            s.rx = g.rightThumbstick.xAxis.value; s.ry = g.rightThumbstick.yAxis.value;
+            s.lt = g.leftTrigger.value; s.rt = g.rightTrigger.value;
+            const struct { GCControllerButtonInput *in; uint32_t b; } m[] = {
+                {g.buttonA, PB_A}, {g.buttonB, PB_B}, {g.buttonX, PB_X}, {g.buttonY, PB_Y}, {g.leftShoulder, PB_LB}, {g.rightShoulder, PB_RB},
+                {g.buttonOptions, PB_VIEW}, {g.buttonMenu, PB_MENU}, {g.leftThumbstickButton, PB_L3}, {g.rightThumbstickButton, PB_R3},
+                {g.dpad.up, PB_UP}, {g.dpad.down, PB_DOWN}, {g.dpad.left, PB_LEFT}, {g.dpad.right, PB_RIGHT}};
+            for (size_t k = 0; k < sizeof m / sizeof *m; k++) if (m[k].in.pressed) s.b |= m[k].b;
+        }
+        pad_tick(&s, dt);
+    });
+    dispatch_resume(t);
+}
+#endif
+
 // ---------------------------------------------------------------- window + capture
 static void capture(int on)
 {
-    static int captured;
-    if (test_mode) return;
     if (on == captured) return;
     captured = on;
+    raw_fx = raw_fy = cursor_fx = cursor_fy = 0;
+    int32_t dx, dy; w32_raw_mouse_sample(&dx, &dy, 1);
+    if (test_mode) return;
     if (on) { [NSCursor hide]; CGAssociateMouseAndMouseCursorPosition(false); }
     else { CGAssociateMouseAndMouseCursorPosition(true); [NSCursor unhide]; }
 }
@@ -415,6 +485,9 @@ static void window_created(uint32_t hwnd, int x, int y, int w, int h, uint32_t s
     game_hwnd = hwnd;
 #endif
     dispatch_async(dispatch_get_main_queue(), ^{
+#ifdef DF_EDITION
+        pad_start();
+#endif
         NSRect f = NSScreen.mainScreen.frame;
         NSWindowStyleMask sm = NSWindowStyleMaskBorderless;
         if (test_mode) { f = NSMakeRect(80, 80, 960, 620); sm = NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable; }
@@ -518,7 +591,7 @@ static void type_text(NSString *text)
 /* After a crash: say so, and offer the report (not in test mode). In the sandbox (Delta Force) Finder can't be asked to
  * show it; the next start, before the sandbox, offers it again. */
 static int sandboxed;
-static void show_report_alert(NSString *title, NSString *path)
+static void show_report_alert_plain(NSString *title, NSString *path)
 {
     NSAlert *al = [NSAlert new]; al.alertStyle = NSAlertStyleWarning; al.messageText = title;
     al.informativeText = [NSString stringWithFormat:@"A report was saved:\n%@\n\nIt says what the game was doing, so the problem can be found and fixed.%@", path,
@@ -528,13 +601,21 @@ static void show_report_alert(NSString *title, NSString *path)
     [NSApp activateIgnoringOtherApps:YES];
     if ([al runModal] == NSAlertFirstButtonReturn) [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
 }
+#ifdef DF2_EDITION
+#define CRASHLOG_GAME @"Delta Force 2"
+#else
+#define CRASHLOG_GAME @"Delta Force"
+#endif
+#define CRASHLOG_REPO @"Joshspeakman/delta-force-macos"
+#define CRASHLOG_OPTIONS @[@"screenShape", @"frameRate"]
+#include "crash_log.m"   /* the crash log (launcher option "Keep a crash log"): show_report_alert */
 static void *game_thread(void *arg)
 {
     (void)arg; char msg[256];
     uint32_t code = w32_run(msg, sizeof msg);
     fprintf(stderr, "DungeonSiegeNative: game ended: %s\n", msg);
     game_running = 0;
-    const char *rp = !strncmp(msg, "fault", 5) ? w32_crash_last_path() : 0;
+    const char *rp = !strncmp(msg, "fault", 5) ? w32_crash_last_path() : crashlog_unreported(msg);
     NSString *path = rp ? @(rp) : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         capture(0);
@@ -639,6 +720,29 @@ static int bundle_launch(const char *argv0, const char **exe, const char **game,
 }
 #endif
 
+/* Quick exit from a controller (with Command-Q and the game's own Quit menu): View + Menu held for 1.5 s quits, from
+ * any controller, in any game or menu. DS_QA_QUIT=hold (development) holds it 3 s after start. */
+static void quick_exit_watch(void)
+{
+    static dispatch_source_t t; static double since; static int qa = -1;
+    if (t) return;
+    if (qa < 0) qa = getenv("DS_QA_QUIT") && !strcmp(getenv("DS_QA_QUIT"), "hold");
+    double start = CACurrentMediaTime();
+    t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(t, DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{
+        int held = qa && CACurrentMediaTime() - start >= 3;
+        for (GCController *c in GCController.controllers) {
+            GCExtendedGamepad *g = c.extendedGamepad;
+            if (g && g.buttonMenu.pressed && g.buttonOptions.pressed) held = 1;
+        }
+        if (!held) { since = 0; return; }
+        if (!since) since = CACurrentMediaTime();
+        else if (CACurrentMediaTime() - since >= 1.5) { fprintf(stderr, "host: quick exit (View + Menu held)\n"); [NSApp terminate:nil]; }
+    });
+    dispatch_resume(t);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -649,7 +753,12 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[k], "--data")) data = argv[k + 1];
         }
 #ifdef DF_EDITION
+#ifdef DS_EASY_INSTALL
+        int ds_easy_install(const char **, const char **, const char **);   /* setup/setup_ui.m: returns only when the game is ready */
+        if (!exe && !game && !data) { if (ds_easy_install(&exe, &game, &data) < 0) bundle_launch(argv[0], &exe, &game, &data); }
+#else
         if (!exe && !game && !data) bundle_launch(argv[0], &exe, &game, &data);
+#endif
 #endif
         if (!exe || !game || !data) { fprintf(stderr, "usage: DungeonSiegeNative --exe <DungeonSiege2.exe> --game <game folder> --data <data folder>\n"); return 1; }
         NSString *bin = [[NSString stringWithUTF8String:argv[0]] stringByDeletingLastPathComponent];
@@ -682,7 +791,7 @@ int main(int argc, char **argv)
 #endif
             }
         }
-        w32_crash_init(data, DS_BUILD); w32_crash_thread("macOS UI thread");
+        w32_crash_init(data, DS_BUILD); crashlog_init(data); w32_crash_thread("macOS UI thread");
         { void w32_registry_install(const char *); w32_registry_install(data); }   /* values the game's installer would have written */
         NSSetUncaughtExceptionHandler(on_objc_exception);
 #ifndef DF_EDITION
@@ -691,7 +800,7 @@ int main(int argc, char **argv)
         test_mode = getenv("DS_TEST") && atoi(getenv("DS_TEST"));
         if (test_mode) parse_script();
 
-        [NSApplication sharedApplication]; [NSApp setActivationPolicy:test_mode ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+        [NSApplication sharedApplication]; [NSApp setActivationPolicy:test_mode ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular]; quick_exit_watch();
         AppDelegate *del = [AppDelegate new]; NSApp.delegate = del;
         NSMenu *bar = [NSMenu new], *appm = [NSMenu new]; NSMenuItem *it = [NSMenuItem new]; it.submenu = appm; [bar addItem:it];
         [appm addItemWithTitle:@"Quit " DS2_TITLE action:@selector(terminate:) keyEquivalent:@"q"]; NSApp.mainMenu = bar;
