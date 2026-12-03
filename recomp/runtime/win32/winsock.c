@@ -90,10 +90,23 @@ static void to_guest(const struct sockaddr_in *a, uint32_t g, uint32_t lenp)
  * that games whose protocol addresses players by IP alone (Delta Force's Netsock answers every peer on one fixed port)
  * can be hosted and joined between two copies. Every socket is bound on 127.0.0.1 at a port of its own copy's range
  * (30000 + 2000 k + port % 2000; sockets the game never binds get one before they send); datagrams to 127.0.0.j go to
- * copy j's range, to 255.255.255.255 to every copy's; senders are shown as 127.0.0.j at their virtual port. */
+ * copy j's range, to 255.255.255.255 to every copy's; senders are shown as 127.0.0.j at their virtual port.
+ * W32_NETVIRT_BASE moves the ranges (30000 unless told): one computer's copy of the network is its own business.
+ * The online relay (df_relay.c) carries this network between computers: with DF_RELAY set, the copy number is the one
+ * the relay gives (the host 1), and the other players' copies are the relay's stand-ins on this computer. */
 static int virt = -1; static uint16_t vports[64]; static int nvports, vnext = 200;
-int w32_netvirt(void) { if (virt < 0) { const char *v = getenv("W32_NETVIRT"); virt = v ? atoi(v) : 0; if (virt < 0 || virt > 9) virt = 0; } return virt; }
-static uint16_t vreal(int k, uint16_t p) { return (uint16_t)(30000 + 2000 * k + p % 2000); }
+int dfrelay_copy(void);
+static int vbase(void) { static int b = -1; if (b < 0) { const char *e = getenv("W32_NETVIRT_BASE"); b = e ? atoi(e) : 30000; if (b < 1024 || b > 45500) b = 30000; } return b; }
+int w32_netvirt(void)
+{
+    if (virt < 0) {
+        int r = dfrelay_copy();
+        if (r > 0) virt = r;
+        else { const char *v = getenv("W32_NETVIRT"); virt = v ? atoi(v) : 0; if (virt < 0 || virt > 9) virt = 0; }
+    }
+    return virt;
+}
+static uint16_t vreal(int k, uint16_t p) { return (uint16_t)(vbase() + 2000 * k + p % 2000); }
 static void vlocal(struct sockaddr_in *a, uint16_t vport)          /* a host address for this copy's virtual port */
 {
     pthread_mutex_lock(&s_lock);
@@ -105,10 +118,19 @@ static void vlocal(struct sockaddr_in *a, uint16_t vport)          /* a host add
 static int vguest(struct sockaddr_in *a)                           /* a host sender -> its virtual address */
 {
     uint16_t r = ntohs(a->sin_port);
-    if (a->sin_addr.s_addr != htonl(INADDR_LOOPBACK) || r < 32000 || r >= 50000) return 0;
-    int k = (r - 30000) / 2000; uint16_t low = (uint16_t)((r - 30000) % 2000), vp = low;
+    if (a->sin_addr.s_addr != htonl(INADDR_LOOPBACK) || r < vbase() + 2000 || r >= vbase() + 20000) return 0;
+    int k = (r - vbase()) / 2000; uint16_t low = (uint16_t)((r - vbase()) % 2000), vp = low;
     for (int i = 0; i < nvports; i++) if (vports[i] % 2000 == low) vp = vports[i];
     a->sin_addr.s_addr = htonl(0x7f000000u | (uint32_t)k); a->sin_port = htons(vp); return 1;
+}
+/* df_relay.c: where copy k's port vport is on this computer; and which copy and port a sender on 127.0.0.1 is */
+uint16_t w32_netvirt_real(int k, uint16_t vport) { return vreal(k, vport); }
+int w32_netvirt_vport(uint16_t real, int *k, uint16_t *vport)
+{
+    struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(real);
+    pthread_mutex_lock(&s_lock); int ok = vguest(&a); pthread_mutex_unlock(&s_lock);
+    if (!ok) return 0;
+    *k = (int)(ntohl(a.sin_addr.s_addr) & 255); *vport = ntohs(a.sin_port); return 1;
 }
 static int vbind_if_needed(uint32_t s, int fd)
 {

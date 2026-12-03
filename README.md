@@ -151,6 +151,8 @@ The choices are kept in the data folder's `launcher.plist` and apply at the next
 | Display → Screen Shape | **This Display** (the game's "1024x768" choice plays at the display's shape, e.g. 1184 × 768 on a 16:10 screen: a wider view) · Original 4:3 (black bars at the sides, as the game shipped) |
 | Display → Frame Rate | **Display (its refresh rate)** (smooth motion between the game's 62.5 ticks a second) · 60 FPS (only on displays faster than 60 Hz: cooler and quieter) · Original (the game's own pacing, as it shipped) |
 | Multiplayer → NovaWorld | **Public Game List** (NovaWorld finds games through the BitTorrent DHT) · LAN and Addresses (no public list; join by address or on your network) |
+| Multiplayer → Online | **The Game's Own** (LAN, Internet by address, NovaWorld) · Online Server (through a relay on Fly.io or Edgegap: no ports to open; its rows below) |
+| Multiplayer → Server, Room, Room Code, Listing, Room Name, Password, Find a Game | Online Server only: the relay's address (paste it), host or join, the room code; a host's room Private or Public (listed under Find a Game), its name and an optional password; a joiner's Find a Game lists the server's public rooms ([docs/DF-RELAY.md](docs/DF-RELAY.md)) |
 | Multiplayer → Router | **Open Port When Hosting** (asks your router, by UPnP or NAT-PMP, to forward UDP 3568; closed on exit) · Leave Router Alone (forward UDP 3568 yourself to host online) |
 | Key Guide | every key of the chosen layout |
 | Updates | shows whether a newer commit of the app's branch is on GitHub; press it to rebuild the app from it, from your own copy (see [Updating](#updating)) |
@@ -170,6 +172,14 @@ Everything is chosen in the game's own multiplayer screens:
 - **NovaWorld**: NovaLogic's service is gone. Hosting with NovaWorld lists the game on BitTorrent's public DHT (no
   server anyone has to run), and on the Join screen NovaWorld → Search lists every game hosted that way, plus the
   ones on your network. NovaLogic's login and web pages are not used.
+
+- **Online Server** (the launch window's Multiplayer, Online): the same games through a relay, so nobody forwards a
+  port or opens a firewall. No relay is built in and the launcher holds no account or key: someone in the group runs a
+  relay (the **game-servers** repository has it, with guides for Fly.io and Edgegap) and everyone pastes its address
+  under **Server**. **Room**: host, and tell friends the **Room Code** (or make the room **Public** so it shows under
+  **Find a Game**, with a **Password** if you like), or join with the host's code or from Find a Game. In the game,
+  host as usual; joiners find it with a LAN or NovaWorld search (Delta Force's Internet: type 127.0.0.1). Everything
+  else: [docs/DF-RELAY.md](docs/DF-RELAY.md).
 
 A hosted game asks the router to forward UDP 3568 (NAT-PMP or UPnP) while it is hosted; the forward is removed at
 exit, and one left by a crash is removed at the next start. If the router can't, forward UDP 3568 to the host by
