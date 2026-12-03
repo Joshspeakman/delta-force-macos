@@ -2,9 +2,9 @@
 """df_art.py <game folder> <art folder> [--no-downloads]
 
 The launch window's and the icon's art (install.sh), written to the data folder's art/ (never to this project):
-  logo.png      the game's logo with transparency: from Steam's store page for the game (app 32620 / 32630); without a
-                download, Delta Force's dagger cut from its own splash screen (Dfbase.pff DFSPLASH.PCX); Delta Force 2
-                then has none (the window writes the title)
+  logo.png      the game's logo with transparency: from Steam's store page for the game (app 32620 / 32630; logo_2x.png when
+                Steam has one, else logo.png); without a download, Delta Force's dagger cut from its own splash screen
+                (Dfbase.pff DFSPLASH.PCX); Delta Force 2 then has none (the window writes the title)
   backdrop.jpg  Steam's library background (a red texture for Delta Force, a gold one for Delta Force 2)
   shot.jpg      one of the screenshots on the store page (400x300), for the launch window's banner (a soldier firing at sunset in
                 Delta Force, the train firefight in Delta Force 2); without it the banner is the logo on the background
@@ -131,7 +131,9 @@ def main():
     df2 = os.path.exists(os.path.join(game, 'Df2.exe')); app = 32630 if df2 else 32620
     cdn = 'https://cdn.cloudflare.steamstatic.com/steam/apps/%d/' % app
     got = []
-    if not nodl and download(cdn + 'logo.png', os.path.join(art, 'logo.png'), b'\x89PNG'): got.append('logo (Steam)')
+    # the logo: Steam's double-size one first (Delta Force 2's: 1280x720, sharp in the launch window's title on a Retina
+    # display; Delta Force has none, 404), else the 1x one
+    if not nodl and any(download(cdn + n, os.path.join(art, 'logo.png'), b'\x89PNG') for n in ('logo_2x.png', 'logo.png')): got.append('logo (Steam)')
     if not nodl and download(cdn + 'library_hero.jpg', os.path.join(art, 'backdrop.jpg'), b'\xff\xd8\xff'): got.append('backdrop (Steam)')
     if not nodl and screenshot(app, os.path.join(art, 'shot.jpg')): got.append('screenshot (Steam)')
     if not os.path.exists(os.path.join(art, 'logo.png')) and not df2 and dagger(game, os.path.join(art, 'logo.png')): got.append('logo (splash screen)')
